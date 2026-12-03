@@ -1,0 +1,393 @@
+import { computePolicyRevision } from "../core/session-key.js";
+import type {
+  BrowserPolicy,
+  ExecutionMode,
+  InboundMessageEvent,
+  MemoryScope,
+  OutputPort,
+  PersonalPrincipal,
+  SchedulerLane,
+  TriggerKind,
+  TurnGrant,
+} from "../core/types.js";
+
+export type RuleTrigger =
+  | `command:${string}`
+  | "mention"
+  | "mention_only"
+  | "unmentioned"
+  | "mention_free"
+  | "any";
+
+export interface ModeDefaultSpec {
+  agent: string;
+  model?: string;
+  agentMode?: string;
+  profile: string;
+  stealth: boolean;
+  requireReply?: boolean;
+  ports: OutputPort[];
+  memoryScopes?: MemoryScope[];
+  browser?: BrowserPolicy;
+}
+
+export interface RoutingRule {
+  name: string;
+  /** `owner`, `*`, `@group_name`, or exact actorId. */
+  who: string[];
+  /** `*`, `self`, `p2p`, `group`, `topic_group`, `#scope_name`, or exact chatId. */
+  where: string[];
+  trigger: RuleTrigger;
+  requireMention?: boolean;
+  mode: ExecutionMode | "ignore" | "deny";
+  agent?: string;
+  model?: string;
+  agentMode?: string;
+  profile?: string;
+  stealth?: boolean;
+  requireReply?: boolean;
+  ports?: OutputPort[];
+  memoryScopes?: MemoryScope[];
+  browser?: BrowserPolicy;
+  activateTopicOnly?: boolean;
+}
+
+export interface PolicyConfig {
+  ownerIds: string[];
+  principals?: Record<string, string[]>;
+  scopes?: Record<string, string[]>;
+  modeDefaults: Partial<Record<ExecutionMode, ModeDefaultSpec>>;
+  rules: RoutingRule[];
+  defaultParticipation?: "ignore";
+}
+
+export interface PolicyEvalContext {
+  topicPresence: boolean;
+}
+
+export interface PolicyEvaluationResult {
+  principal: PersonalPrincipal;
+  grant: TurnGrant;
+  matchedRuleIndex: number;
+}
+
+const DEFAULT_MODE_FALLBACKS: Record<ExecutionMode, ModeDefaultSpec> = {
+  interactive: {
+    agent: "codex",
+    profile: "collab_ro",
+    stealth: false,
+    requireReply: true,
+    ports: ["direct_reply"],
+    memoryScopes: ["shared"],
+    browser: "none",
+  },
+  observation: {
+    agent: "codex",
+    profile: "observer_ro",
+    stealth: true,
+    requireReply: false,
+    ports: ["submit_draft", "whisper_owner", "record_state", "silent"],
+    memoryScopes: ["shared"],
+    browser: "none",
+  },
+  scheduled: {
+    agent: "codex",
+    profile: "owner_ro",
+    stealth: true,
+    requireReply: false,
+    ports: ["whisper_owner", "record_state"],
+    memoryScopes: ["shared"],
+    browser: "none",
+  },
+};
+
+export class PolicyValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PolicyValidationError";
+  }
+}
+
+/**
+ * Validates hard security invariants before a policy config is accepted.
+ * - `profile === "owner"` or `browser === "full"` or `memoryScopes` containing `"personal"`
+ *   can ONLY be granted when `who` is strictly `["owner"]`.
+ */
+export function validatePolicyConfig(config: PolicyConfig): void {
+  if (!Array.isArray(config.ownerIds) || config.ownerIds.length === 0) {
+    throw new PolicyValidationError("policy.ownerIds must contain at least one owner actor ID");
+  }
+  if (!Array.isArray(config.rules)) {
+    throw new PolicyValidationError("policy.rules must be an array");
+  }
+
+  for (let i = 0; i < config.rules.length; i++) {
+    const r = config.rules[i]!;
+    if (!r.name || !Array.isArray(r.who) || r.who.length === 0 || !Array.isArray(r.where) || r.where.length === 0) {
+      throw new PolicyValidationError(`Rule[${i}] must define non-empty name, who[], and where[]`);
+    }
+    const isOwnerOnlyWho = r.who.length === 1 && r.who[0] === "owner";
+    if (r.profile === "owner" && !isOwnerOnlyWho) {
+      throw new PolicyValidationError(
+        `Security violation in rule "${r.name}": profile="owner" can only be granted to who=["owner"]`
+      );
+    }
+    if (r.browser === "full" && !isOwnerOnlyWho) {
+      throw new PolicyValidationError(
+        `Security violation in rule "${r.name}": browser="full" can only be granted to who=["owner"]`
+      );
+    }
+    if (r.memoryScopes?.includes("personal") && !isOwnerOnlyWho) {
+      throw new PolicyValidationError(
+        `Security violation in rule "${r.name}": personal memoryScope can only be granted to who=["owner"]`
+      );
+    }
+  }
+}
+
+export class PolicyEngine {
+  private config: PolicyConfig;
+  private revision: string;
+
+  constructor(config: PolicyConfig) {
+    validatePolicyConfig(config);
+    this.config = structuredClone(config);
+    this.revision = computePolicyRevision(this.config);
+  }
+
+  getPolicyRevision(): string {
+    return this.revision;
+  }
+
+  getConfig(): PolicyConfig {
+    return structuredClone(this.config);
+  }
+
+  updateConfig(nextConfig: PolicyConfig): string {
+    validatePolicyConfig(nextConfig);
+    this.config = structuredClone(nextConfig);
+    this.revision = computePolicyRevision(this.config);
+    return this.revision;
+  }
+
+  isOwner(actorId: string): boolean {
+    return this.config.ownerIds.includes(actorId);
+  }
+
+  /**
+   * Returns true if the message starts with any configured command prefix (e.g. `/o` or `/g`)
+   * for a matching rule. Used by OwnerYield to distinguish "owner speaking normally" from
+   * "owner explicitly invoking a command".
+   */
+  extractMatchingCommand(text: string): { command: string; rest: string } | null {
+    const trimmed = text.trim();
+    if (!trimmed.startsWith("/")) return null;
+    const match = trimmed.match(/^(\/[a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/);
+    if (!match) return null;
+    const cmd = match[1]!;
+    const knownCommands = new Set(
+      this.config.rules
+        .filter((r) => r.trigger.startsWith("command:"))
+        .map((r) => r.trigger.slice("command:".length))
+    );
+    if (!knownCommands.has(cmd)) return null;
+    return { command: cmd, rest: (match[2] ?? "").trim() };
+  }
+
+  evaluate(event: InboundMessageEvent, ctx: PolicyEvalContext): PolicyEvaluationResult {
+    const isOwner = this.isOwner(event.sender.id);
+    const isSelfChat = Boolean(event.conversation.isSelfChat);
+    const cmdInfo = this.extractMatchingCommand(event.message.content);
+
+    let triggerKind: TriggerKind = "observation";
+    if (cmdInfo) {
+      triggerKind = "command";
+    } else if (event.flags.atMe) {
+      triggerKind = "mention";
+    } else if (ctx.topicPresence) {
+      triggerKind = "topic_presence";
+    } else if (event.message.chatType === "p2p" || isSelfChat) {
+      triggerKind = "dm";
+    }
+
+    const principal: PersonalPrincipal = {
+      accountId: event.accountId,
+      actorId: event.sender.id,
+      actorName: event.sender.name,
+      isOwner,
+      isSelfChat,
+      isExternalActor: event.sender.isExternal,
+      isExternalChat: event.conversation.isExternal,
+      chatType: isSelfChat ? "self" : event.message.chatType,
+      trigger: triggerKind,
+    };
+
+    // Ordered first-match evaluation
+    for (let i = 0; i < this.config.rules.length; i++) {
+      const rule = this.config.rules[i]!;
+      if (!this.matchesWho(rule.who, principal)) continue;
+      if (!this.matchesWhere(rule.where, event, isSelfChat)) continue;
+
+      const trig = this.matchesTrigger(rule, event, ctx, cmdInfo);
+      if (!trig.matched) continue;
+
+      if (rule.mode === "ignore" || rule.mode === "deny") {
+        return {
+          principal,
+          matchedRuleIndex: i,
+          grant: this.makeBlockedGrant(rule.mode, rule.name),
+        };
+      }
+
+      const mode: ExecutionMode = rule.mode;
+      const defaults = {
+        ...DEFAULT_MODE_FALLBACKS[mode],
+        ...(this.config.modeDefaults[mode] ?? {}),
+      };
+
+      const lane: SchedulerLane =
+        mode === "interactive" ? "interactive" : mode === "observation" ? "observe" : "schedule";
+
+      const stealth = mode === "observation" ? true : (rule.stealth ?? defaults.stealth);
+      const requireReply = mode === "observation" ? false : (rule.requireReply ?? defaults.requireReply ?? false);
+      const ports = [...(rule.ports ?? defaults.ports)];
+      const rawMemoryScopes = [...(rule.memoryScopes ?? defaults.memoryScopes ?? ["shared"])];
+      // Hard runtime guard: personal memory is NEVER exposed outside owner self-chat or explicit owner command
+      const memoryScopes: MemoryScope[] = rawMemoryScopes.filter((s) => {
+        if (s !== "personal") return true;
+        return principal.isOwner && (principal.isSelfChat || Boolean(trig.command));
+      });
+
+      const browser: BrowserPolicy =
+        mode === "observation" && (rule.browser ?? defaults.browser) === "full"
+          ? "readonly"
+          : (rule.browser ?? defaults.browser ?? "none");
+
+      return {
+        principal,
+        matchedRuleIndex: i,
+        grant: {
+          verdict: "allow",
+          ruleName: rule.name,
+          executionMode: mode,
+          lane,
+          agent: rule.agent ?? defaults.agent,
+          model: rule.model ?? defaults.model,
+          agentMode: rule.agentMode ?? defaults.agentMode,
+          profile: rule.profile ?? defaults.profile,
+          policyRevision: this.revision,
+          stealth,
+          requireReply,
+          allowedOutputPorts: ports,
+          memoryScopes,
+          browser,
+          activateTopicOnly: Boolean(rule.activateTopicOnly),
+          command: trig.command,
+          strippedText: trig.strippedText,
+        },
+      };
+    }
+
+    // Default-Deny fallback: ignore all unmatched chats/messages
+    return {
+      principal,
+      matchedRuleIndex: -1,
+      grant: this.makeBlockedGrant("ignore", "default_ignore"),
+    };
+  }
+
+  /** Dry-run helper for agent-console Rule Simulator. */
+  simulate(event: InboundMessageEvent, ctx: PolicyEvalContext): PolicyEvaluationResult {
+    return this.evaluate(event, ctx);
+  }
+
+  private matchesWho(whoList: string[], principal: PersonalPrincipal): boolean {
+    for (const entry of whoList) {
+      if (entry === "*") return true;
+      if (entry === "owner" && principal.isOwner) return true;
+      if (entry === principal.actorId) return true;
+      if (entry.startsWith("@")) {
+        const groupName = entry.slice(1);
+        const members = this.config.principals?.[groupName] ?? [];
+        if (members.includes(principal.actorId)) return true;
+      }
+    }
+    return false;
+  }
+
+  private matchesWhere(whereList: string[], event: InboundMessageEvent, isSelfChat: boolean): boolean {
+    const chatId = event.message.chatId;
+    const chatType = isSelfChat ? "self" : event.message.chatType;
+
+    for (const entry of whereList) {
+      if (entry === "*") return true;
+      if (entry === "self" && isSelfChat) return true;
+      if (entry === chatId) return true;
+      if (entry === chatType) return true;
+      if (entry.startsWith("#")) {
+        const scopeName = entry.slice(1);
+        const chats = this.config.scopes?.[scopeName] ?? [];
+        if (chats.includes(chatId)) return true;
+      }
+    }
+    return false;
+  }
+
+  private matchesTrigger(
+    rule: RoutingRule,
+    event: InboundMessageEvent,
+    ctx: PolicyEvalContext,
+    cmdInfo: { command: string; rest: string } | null
+  ): { matched: boolean; command?: string; strippedText?: string } {
+    const trigger = rule.trigger;
+    const isDmOrSelf = event.conversation.isSelfChat || event.message.chatType === "p2p";
+
+    if (trigger.startsWith("command:")) {
+      const expected = trigger.slice("command:".length);
+      if (!cmdInfo || cmdInfo.command !== expected) return { matched: false };
+      if (rule.requireMention && !event.flags.atMe && !isDmOrSelf) return { matched: false };
+      return { matched: true, command: cmdInfo.command, strippedText: cmdInfo.rest };
+    }
+
+    if (trigger === "mention") {
+      return { matched: event.flags.atMe || isDmOrSelf };
+    }
+
+    if (trigger === "mention_only") {
+      // AIAM-style: @me OR already active Topic Presence in this thread
+      return { matched: event.flags.atMe || ctx.topicPresence || isDmOrSelf };
+    }
+
+    if (trigger === "unmentioned") {
+      return { matched: !event.flags.atMe && !cmdInfo };
+    }
+
+    if (trigger === "mention_free") {
+      return { matched: true };
+    }
+
+    if (trigger === "any") {
+      return { matched: true };
+    }
+
+    return { matched: false };
+  }
+
+  private makeBlockedGrant(verdict: "ignore" | "deny", ruleName: string): TurnGrant {
+    return {
+      verdict,
+      ruleName,
+      executionMode: "observation",
+      lane: "observe",
+      agent: "none",
+      profile: "none",
+      policyRevision: this.revision,
+      stealth: true,
+      requireReply: false,
+      allowedOutputPorts: ["silent"],
+      memoryScopes: [],
+      browser: "none",
+      activateTopicOnly: false,
+    };
+  }
+}
