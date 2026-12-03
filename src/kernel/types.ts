@@ -321,6 +321,25 @@ export type NormalizedAgentEvent =
       ts: number;
     }
   | {
+      kind: "escalation_requested";
+      traceId: string;
+      sessionKey: string;
+      agent: string;
+      escalationId: string;
+      question: string;
+      ts: number;
+    }
+  | {
+      kind: "escalation_resolved";
+      traceId: string;
+      sessionKey: string;
+      agent: string;
+      escalationId: string;
+      answered: boolean;
+      timedOut?: boolean;
+      ts: number;
+    }
+  | {
       kind: "turn_lifecycle";
       traceId: string;
       sessionKey: string;

@@ -58,6 +58,12 @@ export interface PolicyConfig {
   scopes?: Record<string, string[]>;
   modeDefaults: Partial<Record<ExecutionMode, ModeDefaultSpec>>;
   rules: RoutingRule[];
+  /**
+   * Optional orthogonal side-channel rules (always stealth observation, NEVER direct_reply).
+   * Evaluated independently of primary `rules`, enabling e.g. todo capture on ignore DMs
+   * or @me mentions in both ignore and interactive groups.
+   */
+  passiveRules?: RoutingRule[];
   defaultParticipation?: "ignore";
 }
 
@@ -69,6 +75,7 @@ export interface PolicyEvaluationResult {
   principal: PersonalPrincipal;
   grant: TurnGrant;
   matchedRuleIndex: number;
+  passiveGrants: TurnGrant[];
 }
 
 const DEFAULT_MODE_FALLBACKS: Record<ExecutionMode, ModeDefaultSpec> = {
@@ -117,24 +124,48 @@ export function validatePolicyConfig(config: PolicyConfig): void {
   }
 
   for (let i = 0; i < config.rules.length; i++) {
-    const r = config.rules[i]!;
-    if (!r.name || !Array.isArray(r.who) || r.who.length === 0 || !Array.isArray(r.where) || r.where.length === 0) {
-      throw new PolicyValidationError(`Rule[${i}] must define non-empty name, who[], and where[]`);
+    validateSingleRule(config.rules[i]!, `Rule[${i}]`, false);
+  }
+
+  if (config.passiveRules !== undefined) {
+    if (!Array.isArray(config.passiveRules)) {
+      throw new PolicyValidationError("policy.passiveRules must be an array");
     }
-    const isOwnerOnlyWho = r.who.length === 1 && r.who[0] === "owner";
-    if (r.profile === "owner" && !isOwnerOnlyWho) {
+    for (let i = 0; i < config.passiveRules.length; i++) {
+      validateSingleRule(config.passiveRules[i]!, `PassiveRule[${i}]`, true);
+    }
+  }
+}
+
+function validateSingleRule(r: RoutingRule, label: string, isPassive: boolean): void {
+  if (!r.name || !Array.isArray(r.who) || r.who.length === 0 || !Array.isArray(r.where) || r.where.length === 0) {
+    throw new PolicyValidationError(`${label} must define non-empty name, who[], and where[]`);
+  }
+  const isOwnerOnlyWho = r.who.length === 1 && r.who[0] === "owner";
+  if (r.profile === "owner" && !isOwnerOnlyWho) {
+    throw new PolicyValidationError(
+      `Security violation in rule "${r.name}": profile="owner" can only be granted to who=["owner"]`
+    );
+  }
+  if (r.browser === "full" && !isOwnerOnlyWho) {
+    throw new PolicyValidationError(
+      `Security violation in rule "${r.name}": browser="full" can only be granted to who=["owner"]`
+    );
+  }
+  if (r.memoryScopes?.includes("personal") && !isOwnerOnlyWho) {
+    throw new PolicyValidationError(
+      `Security violation in rule "${r.name}": personal memoryScope can only be granted to who=["owner"]`
+    );
+  }
+  if (isPassive) {
+    if (r.mode !== "observation") {
       throw new PolicyValidationError(
-        `Security violation in rule "${r.name}": profile="owner" can only be granted to who=["owner"]`
+        `Security violation in passive rule "${r.name}": passive rules MUST use mode="observation"`
       );
     }
-    if (r.browser === "full" && !isOwnerOnlyWho) {
+    if (r.ports?.includes("direct_reply")) {
       throw new PolicyValidationError(
-        `Security violation in rule "${r.name}": browser="full" can only be granted to who=["owner"]`
-      );
-    }
-    if (r.memoryScopes?.includes("personal") && !isOwnerOnlyWho) {
-      throw new PolicyValidationError(
-        `Security violation in rule "${r.name}": personal memoryScope can only be granted to who=["owner"]`
+        `Security violation in passive rule "${r.name}": passive rules MUST NOT grant direct_reply`
       );
     }
   }
@@ -212,6 +243,8 @@ export class PolicyEngine {
       trigger: triggerKind,
     };
 
+    const passiveGrants = this.evaluatePassiveRules(event, principal, ctx, cmdInfo, isSelfChat);
+
     for (let i = 0; i < this.config.rules.length; i++) {
       const rule = this.config.rules[i]!;
       if (!this.matchesWho(rule.who, principal)) continue;
@@ -225,6 +258,7 @@ export class PolicyEngine {
           principal,
           matchedRuleIndex: i,
           grant: this.makeBlockedGrant(rule.mode, rule.name),
+          passiveGrants,
         };
       }
 
@@ -274,6 +308,7 @@ export class PolicyEngine {
           command: trig.command,
           strippedText: trig.strippedText,
         },
+        passiveGrants,
       };
     }
 
@@ -281,7 +316,58 @@ export class PolicyEngine {
       principal,
       matchedRuleIndex: -1,
       grant: this.makeBlockedGrant("ignore", "default_ignore"),
+      passiveGrants,
     };
+  }
+
+  private evaluatePassiveRules(
+    event: InboundMessageEvent,
+    principal: PersonalPrincipal,
+    ctx: PolicyEvalContext,
+    cmdInfo: { command: string; rest: string } | null,
+    isSelfChat: boolean
+  ): TurnGrant[] {
+    const passiveRules = this.config.passiveRules ?? [];
+    if (passiveRules.length === 0) return [];
+    const obsDefaults = {
+      ...DEFAULT_MODE_FALLBACKS.observation,
+      ...(this.config.modeDefaults.observation ?? {}),
+    };
+
+    const grants: TurnGrant[] = [];
+    for (const rule of passiveRules) {
+      if (!this.matchesWho(rule.who, principal)) continue;
+      if (!this.matchesWhere(rule.where, event, isSelfChat)) continue;
+      const trig = this.matchesTrigger(rule, event, ctx, cmdInfo);
+      if (!trig.matched) continue;
+
+      const ports = [...(rule.ports ?? obsDefaults.ports)].filter((p) => p !== "direct_reply");
+      const rawMemoryScopes = [...(rule.memoryScopes ?? obsDefaults.memoryScopes ?? ["shared"])];
+      const memoryScopes: MemoryScope[] = rawMemoryScopes.filter((s) => s !== "personal");
+      const rawBrowser = rule.browser ?? obsDefaults.browser ?? "none";
+      const browser: BrowserPolicy = rawBrowser === "full" ? "readonly" : rawBrowser;
+
+      grants.push({
+        verdict: "allow",
+        ruleName: rule.name,
+        executionMode: "observation",
+        lane: "observe",
+        agent: rule.agent ?? obsDefaults.agent,
+        model: rule.model ?? obsDefaults.model,
+        agentMode: rule.agentMode ?? obsDefaults.agentMode,
+        systemPrompt: rule.systemPrompt ?? obsDefaults.systemPrompt,
+        profile: rule.profile ?? obsDefaults.profile,
+        policyRevision: this.revision,
+        stealth: true,
+        requireReply: false,
+        allowedOutputPorts: ports.length > 0 ? ports : ["silent"],
+        memoryScopes,
+        browser,
+        activateTopicOnly: false,
+        isPassive: true,
+      });
+    }
+    return grants;
   }
 
   simulate(event: InboundMessageEvent, ctx: PolicyEvalContext): PolicyEvaluationResult {

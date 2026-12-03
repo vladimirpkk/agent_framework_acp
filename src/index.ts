@@ -19,6 +19,13 @@ export {
   buildChatSessionTools,
   createChatPermissionEvaluator,
   createOwnerNotifyApprover,
+  createOwnerNotifyEscalationBridge,
+  parsePolicyYaml,
+  loadPolicyFile,
+  parseWorkersYaml,
+  loadWorkersFile,
+  PolicyHotReloader,
+  createChatProxyAdminRoutes,
 } from "./presets/chat-proxy/index.js";
 export type {
   ChannelGatewayPort,
@@ -43,6 +50,8 @@ export type {
   CoalescerConfig,
   PreTriageDecision,
   PreTriageHook,
+  ChatEventInterceptor,
+  ChatEventObserver,
   ChatProxyOrchestratorOptions,
   ChatProxySnapshot,
 } from "./presets/chat-proxy/index.js";

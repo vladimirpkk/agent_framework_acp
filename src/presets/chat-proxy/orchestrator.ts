@@ -1,4 +1,8 @@
 import { randomUUID } from "node:crypto";
+import {
+  createAskHumanTool,
+  type HumanEscalationBroker,
+} from "../../kernel/human-escalation.js";
 import type { PermissionBroker } from "../../kernel/permission-broker.js";
 import type { SessionRuntime, SessionRuntimeSnapshot } from "../../kernel/session-runtime.js";
 import type { KernelJobRecord, SessionRecord } from "../../kernel/session-store.js";
@@ -29,6 +33,20 @@ import {
   type TurnSummary,
 } from "./types.js";
 
+/**
+ * Pre-policy interceptor hook (e.g. `/kk` urgent buzz or custom fast commands).
+ * Return `true` to consume the message immediately (skipping PolicyEngine & LLM).
+ */
+export type ChatEventInterceptor = (
+  event: InboundMessageEvent
+) => Promise<boolean> | boolean;
+
+/**
+ * Non-blocking read-only side-channel observer (e.g. realtime Wiki URL ingest).
+ * Runs asynchronously on every non-echo inbound message; errors never affect main chat.
+ */
+export type ChatEventObserver = (event: InboundMessageEvent) => Promise<void> | void;
+
 export interface ChatProxyOrchestratorOptions {
   /** Layer 1 universal ACP SessionRuntime kernel. */
   runtime: SessionRuntime;
@@ -37,6 +55,13 @@ export interface ChatProxyOrchestratorOptions {
   chatStore?: ChatProxyStore;
   ownerNotify?: OwnerNotifyPort;
   permissionBroker?: PermissionBroker;
+  escalationBroker?: HumanEscalationBroker;
+  /** Pre-policy fast interceptors (e.g. `/kk` urgent buzz). */
+  interceptors?: ChatEventInterceptor[];
+  /** Non-blocking side-channel observers (e.g. realtime Wiki link ingest). */
+  observers?: ChatEventObserver[];
+  /** Enable built-in owner `/stop` and `/clear` control commands. Defaults to `true`. */
+  enableBuiltInControlCommands?: boolean;
   coalescerConfig?: CoalescerConfig;
   ackReactionEmoji?: string;
   deliveryFuseMs?: number;
@@ -80,7 +105,7 @@ export class ChatProxyOrchestrator {
   readonly coalescer: DualTrackCoalescer;
 
   private readonly instanceId = `chat_${randomUUID().slice(0, 8)}`;
-  private readonly dedupeKeysByEvent = new WeakMap<InboundMessageEvent, string>();
+  private readonly dedupeKeysByEvent = new WeakMap<InboundMessageEvent, Map<string, string>>();
   private readonly yieldedKeys = new Set<string>();
   private scheduleTimer?: ReturnType<typeof setInterval>;
   private started = false;
@@ -217,6 +242,10 @@ export class ChatProxyOrchestrator {
     };
   }
 
+  getPolicyConfig(): PolicyConfig {
+    return this.opts.policy.getConfig();
+  }
+
   updatePolicy(nextConfig: PolicyConfig): string {
     return this.opts.policy.updateConfig(nextConfig);
   }
@@ -281,6 +310,49 @@ export class ChatProxyOrchestrator {
   private async handleInboundMessage(event: InboundMessageEvent): Promise<void> {
     if (event.flags.isGatewayEcho) return;
 
+    // 1. Fire non-blocking side-channel observers (e.g. Wiki link capture)
+    for (const observer of this.opts.observers ?? []) {
+      void Promise.resolve(observer(event)).catch(() => undefined);
+    }
+
+    // 2. Run pre-policy fast interceptors (e.g. `/kk` urgent buzz)
+    for (const interceptor of this.opts.interceptors ?? []) {
+      const consumed = await interceptor(event);
+      if (consumed) return;
+    }
+
+    // 3. Built-in owner control commands (`/stop`, `/clear`)
+    if (this.opts.enableBuiltInControlCommands !== false && this.opts.policy.isOwner(event.sender.id)) {
+      const trimmed = event.message.content.trim();
+      if (trimmed === "/stop") {
+        this.runtime.cancelWhere((state) => {
+          const m = state.session.metadata;
+          return (
+            m?.accountId === event.accountId &&
+            m?.chatId === event.message.chatId &&
+            m?.anchor === event.message.anchor
+          );
+        });
+        this.coalescer.cancelObservation(event.accountId, event.message.chatId, event.message.anchor);
+        return;
+      }
+      if (trimmed === "/clear") {
+        const sessions = this.runtime.listSessions(500);
+        for (const s of sessions) {
+          if (
+            s.metadata.accountId === event.accountId &&
+            s.metadata.chatId === event.message.chatId &&
+            s.metadata.anchor === event.message.anchor
+          ) {
+            this.runtime.store.deleteSession(s.sessionKey);
+          }
+        }
+        this.chatStore.setTopicPresence(event.accountId, event.message.chatId, event.message.anchor, false);
+        return;
+      }
+    }
+
+    // 4. OwnerYield when owner manually speaks in a non-self chat without an explicit command
     if (event.sender.isSelfAccount && !event.conversation.isSelfChat) {
       const cmd = this.opts.policy.extractMatchingCommand(event.message.content);
       if (!cmd) {
@@ -294,9 +366,25 @@ export class ChatProxyOrchestrator {
       event.message.chatId,
       event.message.anchor
     );
-    const { principal, grant } = this.opts.policy.evaluate(event, { topicPresence });
-    if (grant.verdict !== "allow") return;
+    const { principal, grant, passiveGrants } = this.opts.policy.evaluate(event, { topicPresence });
 
+    // 5. Enqueue primary grant if allowed
+    if (grant.verdict === "allow") {
+      this.claimAndEnqueue(event, principal, grant);
+    }
+
+    // 6. Independently enqueue orthogonal stealth passive grants (e.g. todo capture on ignore DMs / @me)
+    for (const pGrant of passiveGrants) {
+      this.claimAndEnqueue(event, principal, pGrant);
+    }
+  }
+
+  private claimAndEnqueue(
+    event: InboundMessageEvent,
+    principal: PersonalPrincipal,
+    grant: TurnGrant
+  ): void {
+    const scopeTag = grant.isPassive ? `passive:${grant.ruleName}` : "primary";
     const sessionKey = buildChatSessionKey({
       accountId: event.accountId,
       chatId: event.message.chatId,
@@ -305,9 +393,10 @@ export class ChatProxyOrchestrator {
       profile: grant.profile,
       agent: grant.agent,
       policyRevision: grant.policyRevision,
+      passiveRuleName: grant.isPassive ? grant.ruleName : undefined,
     });
 
-    const dedupeKey = `${event.accountId}:${event.message.chatId}:${event.message.msgId}`;
+    const dedupeKey = `${event.accountId}:${event.message.chatId}:${event.message.msgId}:${scopeTag}`;
     const claimed = this.runtime.store.claimInput(
       dedupeKey,
       sessionKey,
@@ -315,7 +404,13 @@ export class ChatProxyOrchestrator {
       event.eventTimeMs
     );
     if (!claimed) return;
-    this.dedupeKeysByEvent.set(event, dedupeKey);
+
+    let map = this.dedupeKeysByEvent.get(event);
+    if (!map) {
+      map = new Map();
+      this.dedupeKeysByEvent.set(event, map);
+    }
+    map.set(scopeTag, dedupeKey);
 
     this.coalescer.enqueue(event, principal, grant);
   }
@@ -344,6 +439,19 @@ export class ChatProxyOrchestrator {
             : "";
       if (requestId && optionId) {
         this.opts.permissionBroker?.resolveApproval(requestId, optionId);
+      }
+      return;
+    }
+
+    if (event.action === "escalation.respond") {
+      const escalationId = typeof payload.escalationId === "string" ? payload.escalationId : "";
+      if (escalationId) {
+        this.opts.escalationBroker?.resolveEscalation(escalationId, {
+          answer: typeof payload.answer === "string" ? payload.answer : undefined,
+          chosenOptionId:
+            typeof payload.chosenOptionId === "string" ? payload.chosenOptionId : undefined,
+          respondedBy: typeof payload.respondedBy === "string" ? payload.respondedBy : "owner",
+        });
       }
       return;
     }
@@ -441,6 +549,7 @@ export class ChatProxyOrchestrator {
     const lastEvent = batch.events[batch.events.length - 1]!;
     const traceId = lastEvent.traceId || `tr_${randomUUID().slice(0, 12)}`;
     const grant = batch.grant;
+    const scopeTag = grant.isPassive ? `passive:${grant.ruleName}` : "primary";
     const sessionKey = buildChatSessionKey({
       accountId: batch.principal.accountId,
       chatId: batch.chatId,
@@ -449,12 +558,13 @@ export class ChatProxyOrchestrator {
       profile: grant.profile,
       agent: grant.agent,
       policyRevision: grant.policyRevision,
+      passiveRuleName: grant.isPassive ? grant.ruleName : undefined,
     });
     const yieldScope = `${batch.principal.accountId}:${batch.chatId}:${batch.anchor}`;
     this.yieldedKeys.delete(yieldScope);
 
     const dedupeKeys = batch.events
-      .map((ev) => this.dedupeKeysByEvent.get(ev))
+      .map((ev) => this.dedupeKeysByEvent.get(ev)?.get(scopeTag))
       .filter((k): k is string => Boolean(k));
     const markAllSideEffect = () => {
       for (const k of dedupeKeys) this.runtime.store.markInputSideEffectPossible(k);
@@ -615,6 +725,10 @@ export class ChatProxyOrchestrator {
     });
 
     const extraTools = this.opts.extraToolsProvider?.(grant) ?? [];
+    const escalationTools =
+      this.opts.escalationBroker && grant.allowedOutputPorts.includes("whisper_owner")
+        ? [createAskHumanTool(this.opts.escalationBroker)]
+        : [];
 
     // Delegate core execution to Layer 1 universal `SessionRuntime`!
     const execResult = await this.runtime.runTurn({
@@ -632,12 +746,14 @@ export class ChatProxyOrchestrator {
           chatId: batch.chatId,
           anchor: batch.anchor,
           executionMode: grant.executionMode,
+          isPassive: Boolean(grant.isPassive),
+          ruleName: grant.ruleName,
           profile: grant.profile,
           browser: grant.browser,
           memoryScopes: grant.memoryScopes,
         },
       },
-      tools: [...chatTools, ...extraTools],
+      tools: [...chatTools, ...escalationTools, ...extraTools],
       permissionEvaluator: createChatPermissionEvaluator(grant, Boolean(this.opts.ownerNotify)),
       hooks: {
         beforeExecute: async () => {

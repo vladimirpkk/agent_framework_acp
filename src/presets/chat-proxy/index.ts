@@ -6,3 +6,5 @@ export * from "./delivery.js";
 export * from "./provenance.js";
 export * from "./chat-tools.js";
 export * from "./orchestrator.js";
+export * from "./config-loader.js";
+export * from "./admin-routes.js";

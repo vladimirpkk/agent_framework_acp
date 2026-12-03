@@ -100,7 +100,13 @@ export interface ControlActionEvent {
   traceId: string;
   accountId: string;
   eventTimeMs: number;
-  action: "draft.approve" | "draft.reject" | "draft.edit_and_send" | "permission.respond" | "turn.break";
+  action:
+    | "draft.approve"
+    | "draft.reject"
+    | "draft.edit_and_send"
+    | "permission.respond"
+    | "escalation.respond"
+    | "turn.break";
   payload: Record<string, unknown>;
 }
 
@@ -123,6 +129,8 @@ export interface TurnGrant {
   memoryScopes: MemoryScope[];
   browser: BrowserPolicy;
   activateTopicOnly: boolean;
+  /** True when produced by a `passiveRules` side-channel rule (always stealth, never direct_reply). */
+  isPassive?: boolean;
   command?: string;
   strippedText?: string;
 }
@@ -211,13 +219,14 @@ export interface ChatMeta {
 }
 
 export interface OwnerNotification {
-  kind: "draft_approval" | "permission_approval" | "whisper" | "alert";
+  kind: "draft_approval" | "permission_approval" | "escalation" | "whisper" | "alert";
   title: string;
   body: string;
   traceId: string;
   jumpUrl?: string;
   draftId?: string;
   permissionRequestId?: string;
+  escalationId?: string;
   actions?: Array<{ id: string; label: string; style?: "primary" | "danger" | "default" }>;
 }
 
@@ -247,6 +256,8 @@ export interface ChatSessionKeyParts {
   profile: string;
   agent: string;
   policyRevision: string;
+  /** Isolates side-channel passive rule sessions from primary sessions. */
+  passiveRuleName?: string;
   occurrenceId?: string;
 }
 
@@ -256,7 +267,7 @@ export interface ChatSessionKeyParts {
  */
 export function buildChatSessionKey(parts: ChatSessionKeyParts): string {
   const segs = [
-    "chat",
+    parts.passiveRuleName ? `passive:${encodeURIComponent(parts.passiveRuleName)}` : "chat",
     encodeURIComponent(parts.accountId),
     encodeURIComponent(parts.chatId),
     encodeURIComponent(parts.anchor || "main"),

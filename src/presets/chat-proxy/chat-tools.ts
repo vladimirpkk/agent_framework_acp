@@ -1,3 +1,4 @@
+import type { HumanEscalationNotifier } from "../../kernel/human-escalation.js";
 import { mcpError, mcpOkJson } from "../../kernel/mcp-hub.js";
 import { isDestructiveToolCall } from "../../kernel/permission-broker.js";
 import type {
@@ -50,6 +51,7 @@ const CHAT_BUILT_IN_TOOL_NAMES = new Set([
   "whisper_owner",
   "record_state",
   "get_context",
+  "ask_human",
 ]);
 
 /**
@@ -281,6 +283,30 @@ export function createOwnerNotifyApprover(ownerNotify: OwnerNotifyPort): Approva
       return { handleId: res.cardMsgId };
     },
     async updateApproval(handleId, statusText) {
+      await ownerNotify.updateCard?.(handleId, statusText);
+    },
+  };
+}
+
+/**
+ * Adapts a chat `OwnerNotifyPort` into the kernel's universal `HumanEscalationNotifier`.
+ */
+export function createOwnerNotifyEscalationBridge(
+  ownerNotify: OwnerNotifyPort
+): HumanEscalationNotifier {
+  return {
+    async notifyEscalation(req) {
+      const res = await ownerNotify.notify({
+        kind: "escalation",
+        title: `🙋 需要你介入: ${req.question.slice(0, 60)}`,
+        body: `${req.context ? `背景:\n${req.context}\n\n` : ""}问题:\n${req.question}`,
+        traceId: req.traceId,
+        escalationId: req.escalationId,
+        actions: req.options?.map((o) => ({ id: o.id, label: o.label, style: "default" })),
+      });
+      return { handleId: res.cardMsgId };
+    },
+    async updateEscalation(handleId, statusText) {
       await ownerNotify.updateCard?.(handleId, statusText);
     },
   };

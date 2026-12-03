@@ -61,7 +61,9 @@ export class DualTrackCoalescer {
       grant.executionMode === "observation" ? "observation" : "interactive";
     const bucketKey =
       track === "observation"
-        ? `observation:${event.accountId}:${event.message.chatId}:${event.message.anchor}`
+        ? grant.isPassive
+          ? `passive:${event.accountId}:${event.message.chatId}:${event.message.anchor}:${grant.ruleName}`
+          : `observation:${event.accountId}:${event.message.chatId}:${event.message.anchor}`
         : `interactive:${event.accountId}:${event.message.chatId}:${event.message.anchor}:${grant.agent}:${grant.profile}:${grant.policyRevision}`;
 
     let bucket = this.buckets.get(bucketKey);
@@ -104,12 +106,17 @@ export class DualTrackCoalescer {
   }
 
   cancelObservation(accountId: string, chatId: string, anchor: string): number {
-    const key = `observation:${accountId}:${chatId}:${anchor}`;
-    const bucket = this.buckets.get(key);
-    if (!bucket) return 0;
-    if (bucket.timer) clearTimeout(bucket.timer);
-    this.buckets.delete(key);
-    return bucket.events.length;
+    const obsKey = `observation:${accountId}:${chatId}:${anchor}`;
+    const passivePrefix = `passive:${accountId}:${chatId}:${anchor}:`;
+    let cancelledEvents = 0;
+    for (const [key, bucket] of [...this.buckets.entries()]) {
+      if (key === obsKey || key.startsWith(passivePrefix)) {
+        if (bucket.timer) clearTimeout(bucket.timer);
+        cancelledEvents += bucket.events.length;
+        this.buckets.delete(key);
+      }
+    }
+    return cancelledEvents;
   }
 
   async flushAll(): Promise<void> {
