@@ -24,6 +24,8 @@ import {
   type PermissionEvaluator,
   type SessionMcpEndpoint,
   type SessionSpec,
+  type SessionSystemPrompt,
+  type SystemPromptCapability,
 } from "./types.js";
 
 interface ActiveTurnRouting {
@@ -43,7 +45,10 @@ interface WorkerRuntime {
   loadSessionSupported: boolean;
   listSessionsSupported: boolean;
   httpMcpSupported: boolean;
+  systemPromptCapability: SystemPromptCapability;
   loadedSessions: Set<string>;
+  /** For workers without native systemPrompt support, inject once on first turn. */
+  pendingFallbackPrompts: Map<string, string>;
   activeTurns: Map<string, ActiveTurnRouting>;
   stderrTail: string[];
   closed: boolean;
@@ -96,6 +101,7 @@ export class AcpClientManager implements AcpBackend {
           loadSessionSupported: false,
           listSessionsSupported: false,
           httpMcpSupported: false,
+          systemPromptCapability: "prompt_fallback",
           activeSessions: 0,
         };
       }
@@ -108,6 +114,7 @@ export class AcpClientManager implements AcpBackend {
         loadSessionSupported: rt.loadSessionSupported,
         listSessionsSupported: rt.listSessionsSupported,
         httpMcpSupported: rt.httpMcpSupported,
+        systemPromptCapability: rt.systemPromptCapability,
         activeSessions: rt.loadedSessions.size,
       };
     });
@@ -141,14 +148,25 @@ export class AcpClientManager implements AcpBackend {
       args.session,
       args.extraMcpServers
     );
+    const resolvedPrompt = resolveSystemPrompt(rt.config.systemPrompt, args.session.systemPrompt);
 
     if (args.existingAcpSessionId && rt.loadSessionSupported) {
       try {
-        const loadRes = (await rt.connection.agent.request("session/load", {
-          sessionId: args.existingAcpSessionId,
-          cwd,
-          mcpServers,
-        })) as { configOptions?: Array<{ id: string }> };
+        const loadPayload = attachNativeSystemPrompt(
+          {
+            sessionId: args.existingAcpSessionId,
+            cwd,
+            mcpServers,
+          },
+          rt.systemPromptCapability,
+          resolvedPrompt
+        );
+        const loadRes = (await this.requestWithAppendFallback(
+          rt,
+          "session/load",
+          loadPayload,
+          resolvedPrompt
+        )) as { configOptions?: Array<{ id: string }> };
         rt.loadedSessions.add(args.existingAcpSessionId);
         await this.applyConfigOptions(rt, args.existingAcpSessionId, args.session, loadRes?.configOptions);
         return {
@@ -164,12 +182,22 @@ export class AcpClientManager implements AcpBackend {
       }
     }
 
-    const created = (await rt.connection.agent.request("session/new", {
-      cwd,
-      mcpServers,
-    })) as { sessionId: string; configOptions?: Array<{ id: string }> };
+    const newPayload = attachNativeSystemPrompt(
+      { cwd, mcpServers },
+      rt.systemPromptCapability,
+      resolvedPrompt
+    );
+    const created = (await this.requestWithAppendFallback(
+      rt,
+      "session/new",
+      newPayload,
+      resolvedPrompt
+    )) as { sessionId: string; configOptions?: Array<{ id: string }> };
 
     rt.loadedSessions.add(created.sessionId);
+    if (resolvedPrompt && rt.systemPromptCapability === "prompt_fallback") {
+      rt.pendingFallbackPrompts.set(created.sessionId, resolvedPrompt.text);
+    }
     await this.applyConfigOptions(rt, created.sessionId, args.session, created.configOptions);
 
     return {
@@ -195,7 +223,11 @@ export class AcpClientManager implements AcpBackend {
     };
     rt.activeTurns.set(sessionId, routing);
 
-    const promptText = buildPromptText(input, rt.config.systemPrompt);
+    const fallbackSystemPrompt = rt.pendingFallbackPrompts.get(sessionId);
+    if (fallbackSystemPrompt) {
+      rt.pendingFallbackPrompts.delete(sessionId);
+    }
+    const promptText = buildPromptText(input, fallbackSystemPrompt);
     let cancelSent = false;
     let hardKillTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -386,9 +418,21 @@ export class AcpClientManager implements AcpBackend {
       agentCapabilities?: {
         loadSession?: boolean;
         mcpCapabilities?: { http?: boolean; sse?: boolean };
-        sessionCapabilities?: { list?: unknown };
+        sessionCapabilities?: { list?: unknown; systemPrompt?: unknown };
+        _meta?: {
+          antigravity?: {
+            systemPrompt?: { append?: boolean };
+          };
+        };
       };
     };
+
+    const systemPromptCapability: SystemPromptCapability =
+      init.agentCapabilities?.sessionCapabilities?.systemPrompt !== undefined
+        ? "standard"
+        : init.agentCapabilities?._meta?.antigravity?.systemPrompt?.append === true
+          ? "antigravity_meta"
+          : "prompt_fallback";
 
     const rt: WorkerRuntime = {
       config,
@@ -399,7 +443,9 @@ export class AcpClientManager implements AcpBackend {
       loadSessionSupported: Boolean(init.agentCapabilities?.loadSession),
       listSessionsSupported: Boolean(init.agentCapabilities?.sessionCapabilities?.list),
       httpMcpSupported: Boolean(init.agentCapabilities?.mcpCapabilities?.http),
+      systemPromptCapability,
       loadedSessions: new Set(),
+      pendingFallbackPrompts: new Map(),
       activeTurns: new Map(),
       stderrTail,
       closed: false,
@@ -419,6 +465,33 @@ export class AcpClientManager implements AcpBackend {
 
     this.workers.set(config.id, rt);
     return rt;
+  }
+
+  private async requestWithAppendFallback(
+    rt: WorkerRuntime,
+    method: "session/new" | "session/load",
+    payload: Record<string, unknown>,
+    resolvedPrompt: { text: string; mode: "append" | "override" } | null
+  ): Promise<unknown> {
+    try {
+      return await rt.connection.agent.request(method, payload);
+    } catch (err) {
+      if (
+        rt.systemPromptCapability === "standard" &&
+        resolvedPrompt &&
+        resolvedPrompt.mode === "override"
+      ) {
+        const retryPayload = {
+          ...payload,
+          systemPrompt: {
+            mode: "append",
+            content: [{ type: "text", text: resolvedPrompt.text }],
+          },
+        };
+        return await rt.connection.agent.request(method, retryPayload);
+      }
+      throw err;
+    }
   }
 
   private buildMcpServers(
@@ -632,6 +705,51 @@ export class AcpClientManager implements AcpBackend {
       }, 400).unref();
     }
   }
+}
+
+function resolveSystemPrompt(
+  workerPrompt?: string,
+  sessionPrompt?: SessionSystemPrompt
+): { text: string; mode: "append" | "override" } | null {
+  const parts: string[] = [];
+  let mode: "append" | "override" = "append";
+  if (workerPrompt?.trim()) parts.push(workerPrompt.trim());
+  if (typeof sessionPrompt === "string") {
+    if (sessionPrompt.trim()) parts.push(sessionPrompt.trim());
+  } else if (sessionPrompt) {
+    if (sessionPrompt.mode) mode = sessionPrompt.mode;
+    if (sessionPrompt.text.trim()) parts.push(sessionPrompt.text.trim());
+  }
+  if (parts.length === 0) return null;
+  return { text: parts.join("\n\n"), mode };
+}
+
+function attachNativeSystemPrompt(
+  basePayload: Record<string, unknown>,
+  capability: SystemPromptCapability,
+  resolved: { text: string; mode: "append" | "override" } | null
+): Record<string, unknown> {
+  if (!resolved) return basePayload;
+  if (capability === "standard") {
+    return {
+      ...basePayload,
+      systemPrompt: {
+        mode: resolved.mode,
+        content: [{ type: "text", text: resolved.text }],
+      },
+    };
+  }
+  if (capability === "antigravity_meta") {
+    return {
+      ...basePayload,
+      _meta: {
+        antigravity: {
+          systemPrompt: { append: resolved.text },
+        },
+      },
+    };
+  }
+  return basePayload;
 }
 
 function extractContentText(content: unknown): string {

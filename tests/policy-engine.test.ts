@@ -153,6 +153,7 @@ function makeSamplePolicy(): PolicyConfig {
         mode: "interactive",
         agent: "codex",
         profile: "collab_ro",
+        systemPrompt: "You are a concise R&D copilot.",
       },
       {
         name: "watch_groups_observer",
@@ -255,6 +256,7 @@ describe("ChatProxy PolicyEngine", () => {
     );
     assert.equal(mentioned.grant.verdict, "allow");
     assert.equal(mentioned.grant.agent, "codex");
+    assert.equal(mentioned.grant.systemPrompt, "You are a concise R&D copilot.");
 
     const followUp = engine.evaluate(
       makeEvent({ chatId: "oc_rd_1", atMe: false }),

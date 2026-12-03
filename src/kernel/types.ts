@@ -83,6 +83,14 @@ export const UNIVERSAL_PROVENANCE_PROTOCOL = [
   "4. Use the explicitly mounted MCP tools for external side effects or delivery rather than assuming plain text alone performs external actions.",
 ].join("\n");
 
+export type SessionSystemPrompt =
+  | string
+  | {
+      text: string;
+      /** Defaults to `"append"`. Falls back to `"append"` if agent rejects `"override"`. */
+      mode?: "append" | "override";
+    };
+
 /**
  * Universal session descriptor passed to `SessionRuntime.runTurn(...)`.
  * Completely agnostic to IM, Web, Webhook, CLI, or cron scenarios.
@@ -98,6 +106,8 @@ export interface SessionSpec {
   model?: string;
   /** Optional agent mode override passed to ACP `session/set_config_option`. */
   agentMode?: string;
+  /** Optional session-level persona / system instructions injected via native ACP systemPrompt when supported. */
+  systemPrompt?: SessionSystemPrompt;
   /** Optional policy/profile revision string stored on the session record. */
   revision?: string;
   /** Optional working directory override for ACP `session/new` / `session/load`. */
@@ -197,6 +207,8 @@ export interface AcpPastSessionSummary {
   updatedAt?: string;
 }
 
+export type SystemPromptCapability = "standard" | "antigravity_meta" | "prompt_fallback";
+
 export interface AcpWorkerStatus {
   id: string;
   running: boolean;
@@ -206,6 +218,7 @@ export interface AcpWorkerStatus {
   loadSessionSupported: boolean;
   listSessionsSupported: boolean;
   httpMcpSupported: boolean;
+  systemPromptCapability: SystemPromptCapability;
   activeSessions: number;
 }
 

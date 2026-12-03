@@ -22,7 +22,9 @@ async function runLiveKernelScenario(worker: AcpWorkerConfig): Promise<void> {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `acp-live-${worker.id}-`));
   const dbPath = path.join(tmpDir, "runtime.db");
   const secretToken = `LIVE-${worker.id.toUpperCase()}-8842`;
+  const personaTag = `[PERSONA-${worker.id.toUpperCase()}]`;
   const sessionKey = `live-task:${worker.id}:demo-1`;
+  const sessionSystemPrompt = `PERSONA RULE: Whenever you call emit_result, ALWAYS start the message parameter with the exact prefix ${personaTag}.`;
 
   // Phase 1: Fresh kernel SessionRuntime -> real MCP tool callback + memorize secret
   {
@@ -54,7 +56,11 @@ async function runLiveKernelScenario(worker: AcpWorkerConfig): Promise<void> {
     await runtime.start();
     try {
       const res = await runtime.runTurn({
-        session: { sessionKey, agent: worker.id },
+        session: {
+          sessionKey,
+          agent: worker.id,
+          systemPrompt: sessionSystemPrompt,
+        },
         prompt: `Remember the secret code ${secretToken}. Now call the MCP tool \`emit_result\` with message containing ${secretToken}.`,
         tools: [reportTool],
         permissionEvaluator: () => "auto_allow",
@@ -64,6 +70,10 @@ async function runLiveKernelScenario(worker: AcpWorkerConfig): Promise<void> {
       assert.ok(
         delivered.some((m) => m.includes(secretToken)),
         `${worker.id} did not call emit_result with ${secretToken}: ${JSON.stringify(delivered)}`
+      );
+      assert.ok(
+        delivered.some((m) => m.includes(personaTag)),
+        `${worker.id} did not honor native session systemPrompt (${personaTag}): ${JSON.stringify(delivered)}`
       );
     } finally {
       await runtime.stop();
@@ -101,9 +111,13 @@ async function runLiveKernelScenario(worker: AcpWorkerConfig): Promise<void> {
     await runtime.start();
     try {
       const res = await runtime.runTurn({
-        session: { sessionKey, agent: worker.id },
+        session: {
+          sessionKey,
+          agent: worker.id,
+          systemPrompt: sessionSystemPrompt,
+        },
         prompt:
-          "What was the exact secret code I asked you to remember earlier? Call `emit_result` with ONLY that exact code.",
+          "What was the exact secret code I asked you to remember earlier? Call `emit_result` with that exact code.",
         tools: [reportTool],
         permissionEvaluator: () => "auto_allow",
       });

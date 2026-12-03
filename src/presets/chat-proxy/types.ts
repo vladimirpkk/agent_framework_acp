@@ -114,6 +114,7 @@ export interface TurnGrant {
   agent: string;
   model?: string;
   agentMode?: string;
+  systemPrompt?: string;
   profile: string;
   policyRevision: string;
   stealth: boolean;

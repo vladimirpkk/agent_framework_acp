@@ -23,6 +23,7 @@ export interface ModeDefaultSpec {
   agent: string;
   model?: string;
   agentMode?: string;
+  systemPrompt?: string;
   profile: string;
   stealth: boolean;
   requireReply?: boolean;
@@ -41,6 +42,7 @@ export interface RoutingRule {
   agent?: string;
   model?: string;
   agentMode?: string;
+  systemPrompt?: string;
   profile?: string;
   stealth?: boolean;
   requireReply?: boolean;
@@ -260,6 +262,7 @@ export class PolicyEngine {
           agent: rule.agent ?? defaults.agent,
           model: rule.model ?? defaults.model,
           agentMode: rule.agentMode ?? defaults.agentMode,
+          systemPrompt: rule.systemPrompt ?? defaults.systemPrompt,
           profile: rule.profile ?? defaults.profile,
           policyRevision: this.revision,
           stealth,

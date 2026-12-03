@@ -625,6 +625,7 @@ export class ChatProxyOrchestrator {
         lane: grant.lane,
         model: grant.model,
         agentMode: grant.agentMode,
+        systemPrompt: grant.systemPrompt,
         revision: grant.policyRevision,
         metadata: {
           accountId: batch.principal.accountId,
