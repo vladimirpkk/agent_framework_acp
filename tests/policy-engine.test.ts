@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { InboundMessageEvent } from "../src/core/types.js";
 import {
   PolicyEngine,
   PolicyValidationError,
+  type InboundMessageEvent,
   type PolicyConfig,
-} from "../src/policy/engine.js";
+} from "../src/presets/chat-proxy/index.js";
 
 function makeEvent(overrides: {
   senderId?: string;
@@ -176,7 +176,7 @@ function makeSamplePolicy(): PolicyConfig {
   };
 }
 
-describe("PolicyEngine", () => {
+describe("ChatProxy PolicyEngine", () => {
   it("defaults to ignore for unmatched groups and DMs (Default-Deny)", () => {
     const engine = new PolicyEngine(makeSamplePolicy());
 
@@ -196,7 +196,6 @@ describe("PolicyEngine", () => {
   it("allows owner and @rd to invoke /o and /g inside any ignore group or DM with strict profile isolation", () => {
     const engine = new PolicyEngine(makeSamplePolicy());
 
-    // Owner /g in an unconfigured group
     const ownerG = engine.evaluate(
       makeEvent({
         senderId: "ou_owner",
@@ -214,7 +213,6 @@ describe("PolicyEngine", () => {
     assert.equal(ownerG.grant.command, "/g");
     assert.equal(ownerG.grant.strippedText, "check deployment status");
 
-    // @rd colleague /g in an unconfigured DM
     const rdG = engine.evaluate(
       makeEvent({
         senderId: "ou_alice",
@@ -231,7 +229,6 @@ describe("PolicyEngine", () => {
     assert.deepEqual(rdG.grant.memoryScopes, ["shared"]);
     assert.equal(rdG.grant.strippedText, "help review this error");
 
-    // Stranger /g in an unconfigured group is still ignored
     const strangerG = engine.evaluate(
       makeEvent({
         senderId: "ou_stranger",
@@ -246,14 +243,12 @@ describe("PolicyEngine", () => {
   it("supports AIAM-style mention_only + TopicPresence, observer stealth, and mention_free", () => {
     const engine = new PolicyEngine(makeSamplePolicy());
 
-    // mention_only without @me and without topicPresence -> ignore
     const unmentioned = engine.evaluate(
       makeEvent({ chatId: "oc_rd_1", atMe: false }),
       { topicPresence: false }
     );
     assert.equal(unmentioned.grant.verdict, "ignore");
 
-    // mention_only with @me -> allow
     const mentioned = engine.evaluate(
       makeEvent({ chatId: "oc_rd_1", atMe: true }),
       { topicPresence: false }
@@ -261,7 +256,6 @@ describe("PolicyEngine", () => {
     assert.equal(mentioned.grant.verdict, "allow");
     assert.equal(mentioned.grant.agent, "codex");
 
-    // mention_only follow-up with topicPresence -> allow without @me
     const followUp = engine.evaluate(
       makeEvent({ chatId: "oc_rd_1", atMe: false }),
       { topicPresence: true }
@@ -269,7 +263,6 @@ describe("PolicyEngine", () => {
     assert.equal(followUp.grant.verdict, "allow");
     assert.equal(followUp.principal.trigger, "topic_presence");
 
-    // observer mode -> stealth=true, lane=observe, no direct_reply
     const observed = engine.evaluate(
       makeEvent({ chatId: "oc_watch_1", atMe: false }),
       { topicPresence: false }
@@ -282,7 +275,6 @@ describe("PolicyEngine", () => {
     assert.ok(!observed.grant.allowedOutputPorts.includes("direct_reply"));
     assert.ok(observed.grant.allowedOutputPorts.includes("submit_draft"));
 
-    // mention_free -> allow directly on agy
     const free = engine.evaluate(
       makeEvent({ chatId: "oc_copilot_1", atMe: false }),
       { topicPresence: false }

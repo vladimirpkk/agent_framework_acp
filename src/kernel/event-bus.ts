@@ -1,35 +1,32 @@
-import type { NormalizedAgentEvent, TurnSummary } from "../core/types.js";
+import type { NormalizedAgentEvent, TurnExecutionResult } from "./types.js";
 
 export type EventListener = (event: NormalizedAgentEvent) => void;
 
 export interface ActiveTurnView {
   traceId: string;
   sessionKey: string;
-  chatId: string;
-  anchor: string;
   agent: string;
   lane: string;
-  executionMode: string;
-  profile: string;
   startedAtMs: number;
   lastTool?: string;
+  metadata?: Record<string, unknown>;
 }
 
 /**
- * In-process observability hub feeding future `agent-console` SSE streams
- * and trace inspection endpoints.
+ * Scenario-agnostic in-process observability bus feeding any SSE console,
+ * telemetry sink, or trace inspector.
  */
 export class ObservabilityBus {
   private readonly listeners = new Set<EventListener>();
   private readonly activeTurns = new Map<string, ActiveTurnView>();
   private readonly recentEvents: NormalizedAgentEvent[] = [];
-  private readonly recentSummaries: TurnSummary[] = [];
+  private readonly recentResults: TurnExecutionResult[] = [];
   private readonly maxEvents: number;
-  private readonly maxSummaries: number;
+  private readonly maxResults: number;
 
-  constructor(options?: { maxEvents?: number; maxSummaries?: number }) {
+  constructor(options?: { maxEvents?: number; maxResults?: number }) {
     this.maxEvents = options?.maxEvents ?? 2000;
-    this.maxSummaries = options?.maxSummaries ?? 200;
+    this.maxResults = options?.maxResults ?? 200;
   }
 
   subscribe(listener: EventListener): () => void {
@@ -63,11 +60,11 @@ export class ObservabilityBus {
     this.activeTurns.set(view.traceId, view);
   }
 
-  completeActiveTurn(traceId: string, summary: TurnSummary): void {
+  completeActiveTurn(traceId: string, result: TurnExecutionResult): void {
     this.activeTurns.delete(traceId);
-    this.recentSummaries.push(summary);
-    if (this.recentSummaries.length > this.maxSummaries) {
-      this.recentSummaries.splice(0, this.recentSummaries.length - this.maxSummaries);
+    this.recentResults.push(result);
+    if (this.recentResults.length > this.maxResults) {
+      this.recentResults.splice(0, this.recentResults.length - this.maxResults);
     }
   }
 
@@ -79,7 +76,7 @@ export class ObservabilityBus {
     return this.recentEvents.filter((e) => e.traceId === traceId);
   }
 
-  listRecentSummaries(limit = 50): TurnSummary[] {
-    return this.recentSummaries.slice(-limit).reverse();
+  listRecentResults(limit = 50): TurnExecutionResult[] {
+    return this.recentResults.slice(-limit).reverse();
   }
 }

@@ -1,26 +1,35 @@
 {
   "name": "agent-framework-acp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Scenario-agnostic Personal Proxy Agent Framework built on Agent Client Protocol (ACP) SDK",
+  "description": "Universal ACP Session Runtime Kernel with pluggable domain presets (including Chat / Personal Proxy)",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./kernel": {
+      "types": "./dist/kernel/index.d.ts",
+      "import": "./dist/kernel/index.js"
+    },
+    "./presets/chat-proxy": {
+      "types": "./dist/presets/chat-proxy/index.d.ts",
+      "import": "./dist/presets/chat-proxy/index.js"
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "clean": "rm -rf dist",
+    "build": "npm run clean && tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test dist/tests/*.test.js",
     "test:live": "npm run build && LIVE_ACP=1 node --test dist/tests/acp-live.test.js"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^2.12.1",
-    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "yaml": "^2.7.0",
     "zod": "^3.25.0"
   },

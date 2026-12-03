@@ -1,39 +1,21 @@
 import { randomUUID } from "node:crypto";
-import type { OwnerNotifyPort } from "../channel/types.js";
-import type { ObservabilityBus } from "../admin/event-bus.js";
-import type { TurnGrant } from "../core/types.js";
-
-export interface AcpPermissionOption {
-  optionId: string;
-  kind?: string;
-  name?: string;
-}
-
-export interface AcpPermissionRequestContext {
-  workerId: string;
-  acpSessionId: string;
-  sessionKey: string;
-  traceId: string;
-  grant: TurnGrant;
-  toolTitle: string;
-  toolKind?: string;
-  options: AcpPermissionOption[];
-}
-
-export type PermissionPolicyDecision = "auto_allow" | "auto_deny" | "ask_owner";
-
-export type PermissionEvaluator = (
-  ctx: AcpPermissionRequestContext
-) => PermissionPolicyDecision;
+import type { ObservabilityBus } from "./event-bus.js";
+import type {
+  AcpPermissionOption,
+  AcpPermissionRequestContext,
+  ApprovalNotifier,
+  PermissionEvaluator,
+  PermissionPolicyDecision,
+} from "./types.js";
 
 export interface PermissionBrokerOptions {
-  ownerNotify?: OwnerNotifyPort;
+  approver?: ApprovalNotifier;
   observability?: ObservabilityBus;
-  /** Timeout before an unanswered owner approval card fails closed to deny. Default 60s. */
+  /** Timeout before an unanswered approval fails closed to deny. Default 60s. */
   approvalTimeoutMs?: number;
-  /** Additional tool title substrings always allowed (framework hub tools are always allowed). */
+  /** Tool title substrings always allowed (e.g. session MCP hub tools). */
   autoAllowToolNames?: string[];
-  /** Custom policy override hook. */
+  /** Default evaluator when the turn doesn't supply a per-turn override. */
   evaluator?: PermissionEvaluator;
 }
 
@@ -41,20 +23,12 @@ interface PendingApproval {
   requestId: string;
   traceId: string;
   options: AcpPermissionOption[];
-  cardMsgId?: string;
+  handleId?: string;
   resolve: (outcome: { outcome: "selected"; optionId: string } | { outcome: "cancelled" }) => void;
   timer: ReturnType<typeof setTimeout>;
 }
 
-const BUILTIN_HUB_TOOLS = [
-  "send_message",
-  "submit_draft",
-  "whisper_owner",
-  "record_state",
-  "get_context",
-  "personal_agent_hub",
-  "personal-agent-session-hub",
-];
+const DEFAULT_HUB_PREFIXES = ["acp_session_hub", "acp-session-mcp-hub", "personal_agent_hub"];
 
 const DESTRUCTIVE_OR_WRITE_KINDS = new Set([
   "edit",
@@ -69,11 +43,10 @@ const DESTRUCTIVE_TITLE_RE =
   /\b(write|edit|delete|remove|rm|exec|shell|bash|run_command|terminal|patch|modify|create_file|mv)\b/i;
 
 /**
- * Intercepts ACP `session/request_permission` requests and enforces TurnGrant boundaries:
- * - Framework SessionMcpHub tools are auto-allowed (they already enforce OutputPort & DeliveryFuse)
- * - Read-only profiles (`*_ro`, `tool_only`) auto-deny any write/execute/terminal tool call
- * - Interactive `owner` profile or escalated actions can ask the Owner via OwnerBot card
- *   and await `resolveApproval(requestId, optionId)` (fail-closed on timeout).
+ * Scenario-agnostic ACP `session/request_permission` broker:
+ * - Supports per-turn `permissionEvaluator` overrides OR a broker-level default evaluator
+ * - Auto-allows framework session-hub MCP tools (which enforce their own session allowlist)
+ * - Supports async out-of-band approval via `ApprovalNotifier` (fail-closed on timeout)
  */
 export class PermissionBroker {
   private readonly pending = new Map<string, PendingApproval>();
@@ -82,15 +55,18 @@ export class PermissionBroker {
 
   constructor(private readonly opts: PermissionBrokerOptions = {}) {
     this.approvalTimeoutMs = opts.approvalTimeoutMs ?? 60_000;
-    this.autoAllowNames = [...BUILTIN_HUB_TOOLS, ...(opts.autoAllowToolNames ?? [])];
+    this.autoAllowNames = [...DEFAULT_HUB_PREFIXES, ...(opts.autoAllowToolNames ?? [])];
   }
 
   async handleRequest(
-    ctx: AcpPermissionRequestContext
+    ctx: AcpPermissionRequestContext,
+    overrideEvaluator?: PermissionEvaluator
   ): Promise<{ outcome: { outcome: "selected"; optionId: string } | { outcome: "cancelled" } }> {
-    const decision = this.opts.evaluator
-      ? this.opts.evaluator(ctx)
-      : this.defaultEvaluate(ctx);
+    const decision: PermissionPolicyDecision = overrideEvaluator
+      ? overrideEvaluator(ctx)
+      : this.opts.evaluator
+        ? this.opts.evaluator(ctx)
+        : this.defaultEvaluate(ctx);
 
     const requestId = `perm_${randomUUID().slice(0, 12)}`;
 
@@ -123,8 +99,8 @@ export class PermissionBroker {
       };
     }
 
-    // ask_owner: requires OwnerNotifyPort; fail closed if unavailable
-    if (!this.opts.ownerNotify) {
+    // ask_approver: requires ApprovalNotifier; fail closed if unavailable
+    if (!this.opts.approver) {
       const denyOpt = pickDenyOption(ctx.options);
       return {
         outcome: denyOpt
@@ -138,8 +114,8 @@ export class PermissionBroker {
         const entry = this.pending.get(requestId);
         if (!entry) return;
         this.pending.delete(requestId);
-        if (entry.cardMsgId) {
-          void this.opts.ownerNotify?.updateCard?.(entry.cardMsgId, "⏱️ 已超时自动拒绝 (fail-closed)");
+        if (entry.handleId) {
+          void this.opts.approver?.updateApproval?.(entry.handleId, "Timed out (denied fail-closed)");
         }
         const denyOpt = pickDenyOption(ctx.options);
         resolve({
@@ -158,32 +134,26 @@ export class PermissionBroker {
       };
       this.pending.set(requestId, pendingEntry);
 
-      void this.opts.ownerNotify!
-        .notify({
-          kind: "permission_approval",
-          title: `权限审批: ${ctx.toolTitle}`,
-          body: `Agent: ${ctx.workerId}\nProfile: ${ctx.grant.profile}\nSession: ${ctx.sessionKey}\nTool: ${ctx.toolTitle}`,
+      void this.opts.approver!
+        .requestApproval({
+          requestId,
           traceId: ctx.traceId,
-          permissionRequestId: requestId,
-          actions: ctx.options.map((o) => ({
-            id: o.optionId,
-            label: o.name ?? o.kind ?? o.optionId,
-            style: isAllowKind(o.kind) ? "primary" : isDenyKind(o.kind) ? "danger" : "default",
-          })),
+          sessionKey: ctx.sessionKey,
+          workerId: ctx.workerId,
+          title: ctx.toolTitle,
+          toolKind: ctx.toolKind,
+          metadata: ctx.session.metadata,
+          options: ctx.options,
         })
         .then((res) => {
-          pendingEntry.cardMsgId = res.cardMsgId;
+          pendingEntry.handleId = res.handleId;
         })
         .catch(() => {
-          // If card delivery itself fails, fail closed immediately
           this.resolveApproval(requestId, "__deny__");
         });
     });
   }
 
-  /**
-   * Resolves a pending `ask_owner` permission request from an OwnerBot card callback.
-   */
   resolveApproval(requestId: string, decisionOrOptionId: string): boolean {
     const entry = this.pending.get(requestId);
     if (!entry) return false;
@@ -199,9 +169,9 @@ export class PermissionBroker {
       chosen = entry.options.find((o) => o.optionId === decisionOrOptionId);
     }
 
-    if (entry.cardMsgId) {
-      const label = chosen ? `${chosen.name ?? chosen.optionId}` : "已取消";
-      void this.opts.ownerNotify?.updateCard?.(entry.cardMsgId, `✅ 已处理: ${label}`);
+    if (entry.handleId) {
+      const label = chosen ? `${chosen.name ?? chosen.optionId}` : "cancelled";
+      void this.opts.approver?.updateApproval?.(entry.handleId, `Resolved: ${label}`);
     }
 
     entry.resolve(
@@ -230,33 +200,22 @@ export class PermissionBroker {
       }
     }
 
-    const isReadOnlyProfile =
-      ctx.grant.profile.endsWith("_ro") ||
-      ctx.grant.profile === "tool_only" ||
-      ctx.grant.executionMode === "observation";
-
     const isDestructive =
       (ctx.toolKind ? DESTRUCTIVE_OR_WRITE_KINDS.has(ctx.toolKind.toLowerCase()) : false) ||
       DESTRUCTIVE_TITLE_RE.test(ctx.toolTitle);
 
-    if (isReadOnlyProfile && isDestructive) {
-      return "auto_deny";
+    if (isDestructive) {
+      return this.opts.approver ? "ask_approver" : "auto_deny";
     }
-
-    if (ctx.grant.profile === "owner") {
-      return isDestructive && this.opts.ownerNotify ? "ask_owner" : "auto_allow";
-    }
-
-    return isDestructive ? "auto_deny" : "auto_allow";
+    return "auto_allow";
   }
 }
 
-function isAllowKind(kind?: string): boolean {
-  return kind === "allow_once" || kind === "allow_always";
-}
-
-function isDenyKind(kind?: string): boolean {
-  return kind === "reject_once" || kind === "reject_always";
+export function isDestructiveToolCall(toolTitle: string, toolKind?: string): boolean {
+  return (
+    (toolKind ? DESTRUCTIVE_OR_WRITE_KINDS.has(toolKind.toLowerCase()) : false) ||
+    DESTRUCTIVE_TITLE_RE.test(toolTitle)
+  );
 }
 
 function pickAllowOption(options: AcpPermissionOption[]): AcpPermissionOption | undefined {

@@ -1,20 +1,78 @@
 # `agent_framework_acp`
 
-Cleanroom, scenario-agnostic Personal Proxy Agent **framework layer** built on the **Agent Client Protocol (ACP) SDK (`@agentclientprotocol/sdk`)**.
+A **two-layer, universal Agent Client Protocol (ACP) Runtime Framework** built on `@agentclientprotocol/sdk`.
 
-## Core Modules
+## Architecture: Universal Kernel + Domain Presets
 
-| Module | Path | Responsibility |
-| :--- | :--- | :--- |
-| Core & Provenance | `src/core/` | Normalized event/grant types, deterministic `sessionKey` / UUIDv5, `agent-runtime-turn/v1` anti-injection envelope |
-| Channel Ports | `src/channel/types.ts` | Transport-neutral `ChannelGatewayPort` and `OwnerNotifyPort` (zero IM SDK coupling) |
-| Policy Engine | `src/policy/engine.ts` | Default-Deny `who × where × trigger` rule table (`/o`, `/g`, `mention_only` + `Topic Presence`, `observer`, `mention_free`), hard owner-only security invariants, `policyRevision` fingerprinting & dry-run simulator |
-| Runtime Store | `src/store/runtime-store.ts` | Crash-safe `node:sqlite` WAL store (`session_threads`, `delivery_ledger`, `draft_outbox` CAS FSM, `deferred_schedules` lease/fencing, `dedupe_ledger`) |
-| Pipeline | `src/pipeline/` | 3-lane `MultiLaneSessionScheduler` (`interactive` / `observe` / `schedule`), `DualTrackCoalescer` + L1 `PreTriageHook`, transactional `TurnOutputController` + `DeliveryFuse` + flicker-free `TurnAcknowledgement` |
-| Session MCP Hub | `src/mcp/` | Loopback per-session MCP server (`127.0.0.1:<ephemeral>`, timing-safe Bearer token, dynamic port-gated tools) + universal `stdio-shim.ts` |
-| ACP Layer | `src/acp/` | `AcpClientManager` (native stdio NDJSON via `@agentclientprotocol/sdk`, `session/new`, `session/load`, `session/set_config_option`, `session/cancel` + hard-kill fallback, `session/list`) & `PermissionBroker` |
-| Observability | `src/admin/event-bus.ts` | Normalized live event bus & trace history feeding `agent-console` |
-| Orchestrator | `src/runtime/orchestrator.ts` | `PersonalAgentOrchestrator` tying Gateway, Policy, Coalescer, Scheduler, MCP Hub, ACP, Draft approval, `OwnerYield`, Past-session attach, and Scheduled jobs together |
+```text
+Any Event / Trigger Source (IM, Web UI, Webhook, CI/CD, Alerts, Cron, CLI)
+                           │
+                           ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│  Layer 2: Domain Presets (e.g. `src/presets/chat-proxy/`)            │
+│  - Default-Deny PolicyEngine, DualTrackCoalescer, OwnerYield         │
+│  - DraftOutbox CAS Approval, DeliveryFuse, TurnAcknowledgement       │
+│  - Pluggable Chat MCP tools (`send_message`, `submit_draft`, ...)    │
+└──────────────────────────┬───────────────────────────────────────────┘
+                           │ strict unidirectional dependency
+                           ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│  Layer 1: Universal ACP Session Runtime Kernel (`src/kernel/`)       │
+│  ZERO IM / domain coupling. Core primitive: `SessionSpec -> Turn`    │
+│  - `SessionRuntime` (runTurn, cancelTurn, attachPastSession)         │
+│  - `AcpClientManager` (Codex / Agy / Claude over native stdio ACP)   │
+│  - `SessionMcpHub` + `stdio-shim` (loopback per-session MCP tools)   │
+│  - `PermissionBroker` (per-turn evaluator + async ApprovalNotifier)  │
+│  - `MultiLaneSessionScheduler` (per-session FIFO + arbitrary lanes)  │
+│  - `KernelStore` (SQLite WAL sessions, lease/fencing jobs, dedupe)   │
+│  - `ObservabilityBus` (live normalized events & trace history)       │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+## Quick Start: Using Layer 1 Directly (Any Non-Chat Scenario)
+
+```ts
+import { SessionRuntime, AcpClientManager, mcpOkJson } from "agent-framework-acp/kernel";
+
+const runtime = new SessionRuntime({
+  acp: new AcpClientManager({
+    workers: [
+      { id: "codex", command: "codex-acp", args: [] },
+      { id: "agy", command: "agy", args: ["acp", "--stdio"] },
+    ],
+  }),
+  lanes: { pr_review: 4, cron: 2 },
+});
+
+await runtime.start();
+
+const result = await runtime.runTurn({
+  session: { sessionKey: "pr:org/repo#42", agent: "codex", lane: "pr_review" },
+  prompt: "Review PR #42 and call post_review_comment with findings.",
+  tools: [
+    {
+      definition: {
+        name: "post_review_comment",
+        description: "Post a review comment on GitHub PR",
+        inputSchema: {
+          type: "object",
+          properties: { body: { type: "string" } },
+          required: ["body"],
+        },
+      },
+      handler: async (args) => mcpOkJson({ posted: true, body: args.body }),
+    },
+  ],
+});
+```
+
+## Built-in Preset: `presets/chat-proxy`
+
+`agent-framework-acp/presets/chat-proxy` provides the full IM / Personal Proxy Agent kit (`ChatProxyOrchestrator` / `PersonalAgentOrchestrator`) built strictly on top of `SessionRuntime`:
+- Default-Deny `who × where × trigger` routing (`/o`, `/g`, `mention_only + TopicPresence`, `observer`, `mention_free`)
+- Dual-track coalescer + L1 `PreTriageHook`
+- `OwnerYield` (cancels buffered observation + aborts in-flight ACP turn + supersedes pending drafts)
+- Atomic CAS `DraftOutbox` + `DeliveryFuse` + flicker-free `TurnAcknowledgement`
 
 ## Commands
 
@@ -23,5 +81,5 @@ npm run typecheck
 npm run build
 npm test
 # Opt-in live end-to-end test against real `agy acp` and `codex-acp`:
-npm run test:live
+LIVE_AGY_HOME=... LIVE_CODEX_ACP_BIN=... LIVE_CODEX_HOME=... npm run test:live
 ```

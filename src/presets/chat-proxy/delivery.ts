@@ -1,5 +1,12 @@
-import type { ChannelGatewayPort, OutboundMessage, OutboundSendResult } from "../channel/types.js";
-import type { ExecutionMode, OutputPort, TurnDisposition, TurnGrant } from "../core/types.js";
+import type {
+  ChannelGatewayPort,
+  ExecutionMode,
+  OutboundMessage,
+  OutboundSendResult,
+  OutputPort,
+  TurnDisposition,
+  TurnGrant,
+} from "./types.js";
 
 export class DeliveryFuseError extends Error {
   constructor(message: string) {
@@ -16,13 +23,6 @@ export interface TurnOutputOptions {
   verifyBeforeDeliver?: () => string | null;
 }
 
-/**
- * Transactional per-turn output controller:
- * - Enforces OutputPort capability whitelist from TurnGrant
- * - Enforces maxDirectMessages quota & normalized per-turn text dedup
- * - Wraps physical send in a hard DeliveryFuse timeout (never blindly retries uncertain sends)
- * - Computes canonical TurnDisposition (never sends fallback after >=1 confirmed send or in stealth mode)
- */
 export class TurnOutputController {
   private sentCount = 0;
   private attemptedCount = 0;
@@ -64,23 +64,15 @@ export class TurnOutputController {
     gateway: ChannelGatewayPort,
     message: OutboundMessage
   ): Promise<{ ok: boolean; msgId?: string; skippedReason?: string; error?: string }> {
-    if (this.closed) {
-      return { ok: false, error: "turn_output_closed" };
-    }
-    if (!this.hasPort("direct_reply")) {
-      return { ok: false, error: "port_not_granted:direct_reply" };
-    }
-    if (this.deliveryUncertain) {
-      return { ok: false, error: "delivery_uncertain_locked" };
-    }
+    if (this.closed) return { ok: false, error: "turn_output_closed" };
+    if (!this.hasPort("direct_reply")) return { ok: false, error: "port_not_granted:direct_reply" };
+    if (this.deliveryUncertain) return { ok: false, error: "delivery_uncertain_locked" };
     if (this.sentCount >= this.maxDirectMessages) {
       return { ok: false, error: "max_messages_per_run_exceeded" };
     }
 
     const guardRejection = this.opts.verifyBeforeDeliver?.();
-    if (guardRejection) {
-      return { ok: false, error: guardRejection };
-    }
+    if (guardRejection) return { ok: false, error: guardRejection };
 
     const norm = message.text.trim().replace(/\s+/g, " ");
     if (norm && this.sentNormalizedTexts.has(norm)) {
@@ -113,10 +105,7 @@ export class TurnOutputController {
       return { ok: false, error: result.errorCode ?? "gateway_send_failed" };
     } catch (err) {
       this.deliveryUncertain = true;
-      return {
-        ok: false,
-        error: err instanceof Error ? err.message : String(err),
-      };
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
     } finally {
       if (timer) clearTimeout(timer);
     }
@@ -143,7 +132,6 @@ export class TurnOutputController {
     if (args.policyStale) return "policy_stale";
     if (args.wasCancelled) return "cancelled";
 
-    // Once >= 1 direct reply is confirmed delivered, NEVER emit an error fallback
     if (this.sentCount > 0) return "answered";
     if (this.draftIds.length > 0) return "drafted";
     if (this.whisperCount > 0) return "whispered";
@@ -163,10 +151,6 @@ export class TurnOutputController {
   }
 }
 
-/**
- * Flicker-free serialized reaction acknowledgement state machine (borrowed from AIAM TurnAcknowledgement).
- * Never executes when stealth=true (observation mode).
- */
 export class TurnAcknowledgement {
   private activeMsgId: string | null = null;
   private chain: Promise<void> = Promise.resolve();
@@ -183,7 +167,6 @@ export class TurnAcknowledgement {
     this.chain = this.chain.then(async () => {
       if (this.disposed || this.activeMsgId === msgId) return;
       const previous = this.activeMsgId;
-      // Add new reaction BEFORE removing previous one (zero visual flicker)
       try {
         await this.gateway.addReaction?.(msgId, this.emoji);
         this.activeMsgId = msgId;

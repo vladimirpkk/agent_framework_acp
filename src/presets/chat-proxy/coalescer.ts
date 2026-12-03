@@ -1,4 +1,4 @@
-import type { InboundMessageEvent, PersonalPrincipal, TurnGrant } from "../core/types.js";
+import type { InboundMessageEvent, PersonalPrincipal, TurnGrant } from "./types.js";
 
 export type PreTriageDecision =
   | { action: "discard"; reason?: string }
@@ -35,11 +35,6 @@ interface PendingBucket {
   timer?: ReturnType<typeof setTimeout>;
 }
 
-/**
- * Dual-track ingress coalescer:
- * - Track A (interactive): short burst-coalescing window (e.g. 300ms) for multi-message bursts.
- * - Track B (observation): silence-debounce buffer (e.g. 30s) + maxBatchSize + pluggable L1 PreTriageHook.
- */
 export class DualTrackCoalescer {
   private readonly buckets = new Map<string, PendingBucket>();
   private readonly interactiveWindowMs: number;
@@ -84,7 +79,6 @@ export class DualTrackCoalescer {
     }
 
     bucket.events.push(event);
-    // Keep latest principal/grant metadata for the bucket
     bucket.principal = principal;
     bucket.grant = grant;
 
@@ -109,9 +103,6 @@ export class DualTrackCoalescer {
     }, delayMs);
   }
 
-  /**
-   * Cancels pending buffered observation batches for (chatId, anchor) on OwnerYield.
-   */
   cancelObservation(accountId: string, chatId: string, anchor: string): number {
     const key = `observation:${accountId}:${chatId}:${anchor}`;
     const bucket = this.buckets.get(key);
@@ -121,7 +112,6 @@ export class DualTrackCoalescer {
     return bucket.events.length;
   }
 
-  /** Flushes all pending buckets immediately (useful in tests and graceful shutdown). */
   async flushAll(): Promise<void> {
     const keys = [...this.buckets.keys()];
     for (const k of keys) {

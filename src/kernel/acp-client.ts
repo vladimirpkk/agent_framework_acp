@@ -7,26 +7,30 @@ import {
   type ClientConnection,
   type McpServer,
 } from "@agentclientprotocol/sdk";
-import type { ObservabilityBus } from "../admin/event-bus.js";
-import { RUNTIME_INPUT_PROVENANCE_PROTOCOL } from "../core/provenance.js";
-import type { TurnGrant } from "../core/types.js";
-import { resolveStdioShimPath, type SessionMcpEndpoint } from "../mcp/session-mcp-hub.js";
-import { PermissionBroker, type AcpPermissionOption } from "./permission-broker.js";
-import type {
-  AcpBackend,
-  AcpExternalMcpServer,
-  AcpPastSessionSummary,
-  AcpSessionHandle,
-  AcpTurnInput,
-  AcpTurnResult,
-  AcpWorkerConfig,
-  AcpWorkerStatus,
+import type { ObservabilityBus } from "./event-bus.js";
+import { resolveStdioShimPath } from "./mcp-hub.js";
+import { PermissionBroker } from "./permission-broker.js";
+import {
+  UNIVERSAL_PROVENANCE_PROTOCOL,
+  type AcpBackend,
+  type AcpExternalMcpServer,
+  type AcpPastSessionSummary,
+  type AcpPermissionOption,
+  type AcpSessionHandle,
+  type AcpTurnInput,
+  type AcpTurnResult,
+  type AcpWorkerConfig,
+  type AcpWorkerStatus,
+  type PermissionEvaluator,
+  type SessionMcpEndpoint,
+  type SessionSpec,
 } from "./types.js";
 
 interface ActiveTurnRouting {
   traceId: string;
   sessionKey: string;
-  grant: TurnGrant;
+  session: SessionSpec;
+  permissionEvaluator?: PermissionEvaluator;
   chunks: string[];
 }
 
@@ -39,9 +43,7 @@ interface WorkerRuntime {
   loadSessionSupported: boolean;
   listSessionsSupported: boolean;
   httpMcpSupported: boolean;
-  /** Sessions currently alive inside this worker process (acpSessionId -> metadata). */
   loadedSessions: Set<string>;
-  /** Currently executing turn per acpSessionId (for routing session/update & permission requests). */
   activeTurns: Map<string, ActiveTurnRouting>;
   stderrTail: string[];
   closed: boolean;
@@ -51,19 +53,12 @@ export interface AcpClientManagerOptions {
   workers: AcpWorkerConfig[];
   observability?: ObservabilityBus;
   permissionBroker?: PermissionBroker;
-  /** Path to compiled stdio-shim.js. Defaults to sibling `dist/mcp/stdio-shim.js`. */
   stdioShimPath?: string;
   clientInfo?: { name: string; version: string };
 }
 
 /**
- * Multi-Agent ACP Client Manager powered by `@agentclientprotocol/sdk`:
- * - Spawns and supervises peer ACP worker processes (`agy acp`, `codex-acp`, `claude-agent-acp`, etc.)
- *   over native local stdio NDJSON streams.
- * - Normalizes `session/update` events into `NormalizedAgentEvent` for `ObservabilityBus`.
- * - Bridges `session/request_permission` through `PermissionBroker`.
- * - Handles `session/new`, cross-process `session/load` resume with automatic rebuild fallback,
- *   `session/set_config_option` (mode/model), `session/cancel` + hard kill fallback, and `session/list`.
+ * Pure scenario-agnostic ACP Client Manager powered by `@agentclientprotocol/sdk`.
  */
 export class AcpClientManager implements AcpBackend {
   private readonly configs = new Map<string, AcpWorkerConfig>();
@@ -83,7 +78,7 @@ export class AcpClientManager implements AcpBackend {
     this.stdioShimPath = opts.stdioShimPath ?? resolveStdioShimPath();
     this.clientInfo = opts.clientInfo ?? {
       name: "agent-framework-acp",
-      version: "0.1.0",
+      version: "0.2.0",
     };
   }
 
@@ -119,21 +114,20 @@ export class AcpClientManager implements AcpBackend {
   }
 
   async ensureSession(args: {
-    workerId: string;
-    sessionKey: string;
+    session: SessionSpec;
     sessionUuid: string;
-    grant: TurnGrant;
     mcpEndpoint: SessionMcpEndpoint;
     existingAcpSessionId?: string;
-    cwd?: string;
+    extraMcpServers?: AcpExternalMcpServer[];
   }): Promise<AcpSessionHandle> {
-    const rt = await this.ensureWorker(args.workerId);
-    const cwd = args.cwd ?? rt.config.cwd ?? process.cwd();
+    const workerId = args.session.agent;
+    const rt = await this.ensureWorker(workerId);
+    const cwd = args.session.cwd ?? rt.config.cwd ?? process.cwd();
 
     if (args.existingAcpSessionId && rt.loadedSessions.has(args.existingAcpSessionId)) {
       return {
-        workerId: args.workerId,
-        sessionKey: args.sessionKey,
+        workerId,
+        sessionKey: args.session.sessionKey,
         sessionUuid: args.sessionUuid,
         acpSessionId: args.existingAcpSessionId,
         resumed: false,
@@ -141,9 +135,13 @@ export class AcpClientManager implements AcpBackend {
       };
     }
 
-    const mcpServers = this.buildMcpServers(rt, args.mcpEndpoint, args.grant);
+    const mcpServers = this.buildMcpServers(
+      rt,
+      args.mcpEndpoint,
+      args.session,
+      args.extraMcpServers
+    );
 
-    // Try cross-process `session/load` when we have a persisted acpSessionId
     if (args.existingAcpSessionId && rt.loadSessionSupported) {
       try {
         const loadRes = (await rt.connection.agent.request("session/load", {
@@ -152,17 +150,17 @@ export class AcpClientManager implements AcpBackend {
           mcpServers,
         })) as { configOptions?: Array<{ id: string }> };
         rt.loadedSessions.add(args.existingAcpSessionId);
-        await this.applyConfigOptions(rt, args.existingAcpSessionId, args.grant, loadRes?.configOptions);
+        await this.applyConfigOptions(rt, args.existingAcpSessionId, args.session, loadRes?.configOptions);
         return {
-          workerId: args.workerId,
-          sessionKey: args.sessionKey,
+          workerId,
+          sessionKey: args.session.sessionKey,
           sessionUuid: args.sessionUuid,
           acpSessionId: args.existingAcpSessionId,
           resumed: true,
           rebuilt: false,
         };
       } catch {
-        // Fall through cleanly to session/new and flag rebuilt=true
+        // Fall through cleanly to session/new with rebuilt=true
       }
     }
 
@@ -172,11 +170,11 @@ export class AcpClientManager implements AcpBackend {
     })) as { sessionId: string; configOptions?: Array<{ id: string }> };
 
     rt.loadedSessions.add(created.sessionId);
-    await this.applyConfigOptions(rt, created.sessionId, args.grant, created.configOptions);
+    await this.applyConfigOptions(rt, created.sessionId, args.session, created.configOptions);
 
     return {
-      workerId: args.workerId,
-      sessionKey: args.sessionKey,
+      workerId,
+      sessionKey: args.session.sessionKey,
       sessionUuid: args.sessionUuid,
       acpSessionId: created.sessionId,
       resumed: false,
@@ -191,7 +189,8 @@ export class AcpClientManager implements AcpBackend {
     const routing: ActiveTurnRouting = {
       traceId: input.traceId,
       sessionKey: input.handle.sessionKey,
-      grant: input.grant,
+      session: input.session,
+      permissionEvaluator: input.permissionEvaluator,
       chunks: [],
     };
     rt.activeTurns.set(sessionId, routing);
@@ -291,7 +290,9 @@ export class AcpClientManager implements AcpBackend {
 
     const config = this.configs.get(workerId);
     if (!config) {
-      throw new Error(`Unknown ACP worker "${workerId}". Configured workers: [${[...this.configs.keys()].join(", ")}]`);
+      throw new Error(
+        `Unknown ACP worker "${workerId}". Configured workers: [${[...this.configs.keys()].join(", ")}]`
+      );
     }
 
     const startPromise = this.spawnAndInitialize(config).finally(() => {
@@ -334,7 +335,6 @@ export class AcpClientManager implements AcpBackend {
         const options = Array.isArray(p?.options) ? p.options : [];
 
         if (!active) {
-          // No active turn mapped: fail closed
           const deny = options.find((o) => o.kind === "reject_once" || o.kind === "reject_always");
           return {
             outcome: deny
@@ -343,16 +343,19 @@ export class AcpClientManager implements AcpBackend {
           };
         }
 
-        return this.permissionBroker.handleRequest({
-          workerId: config.id,
-          acpSessionId: sessionId,
-          sessionKey: active.sessionKey,
-          traceId: active.traceId,
-          grant: active.grant,
-          toolTitle: p?.toolCall?.title ?? p?.toolCall?.kind ?? "unknown_tool",
-          toolKind: p?.toolCall?.kind,
-          options,
-        });
+        return this.permissionBroker.handleRequest(
+          {
+            workerId: config.id,
+            acpSessionId: sessionId,
+            sessionKey: active.sessionKey,
+            traceId: active.traceId,
+            session: active.session,
+            toolTitle: p?.toolCall?.title ?? p?.toolCall?.kind ?? "unknown_tool",
+            toolKind: p?.toolCall?.kind,
+            options,
+          },
+          active.permissionEvaluator
+        );
       })
       .onNotification("session/update", ({ params }) => {
         const rt = runtimeRef.current;
@@ -421,32 +424,39 @@ export class AcpClientManager implements AcpBackend {
   private buildMcpServers(
     rt: WorkerRuntime,
     endpoint: SessionMcpEndpoint,
-    grant: TurnGrant
+    session: SessionSpec,
+    extraFromCaller?: AcpExternalMcpServer[]
   ): McpServer[] {
     const servers: McpServer[] = [];
-    const pref = rt.config.mcpTransport ?? "auto";
-    const useHttp = pref === "http" && rt.httpMcpSupported;
 
-    if (useHttp) {
-      servers.push({
-        type: "http",
-        name: "personal_agent_hub",
-        url: endpoint.url,
-        headers: [{ name: "Authorization", value: `Bearer ${endpoint.token}` }],
-      });
-    } else {
-      servers.push({
-        name: "personal_agent_hub",
-        command: process.execPath,
-        args: [this.stdioShimPath],
-        env: [
-          { name: "ACP_MCP_HUB_URL", value: endpoint.url },
-          { name: "ACP_MCP_SESSION_TOKEN", value: endpoint.token },
-        ],
-      });
+    // Only mount SessionMcpHub when this session actually exposes >= 1 tool
+    if (endpoint.tools.length > 0) {
+      const pref = rt.config.mcpTransport ?? "auto";
+      const useHttp = pref === "http" && rt.httpMcpSupported;
+      if (useHttp) {
+        servers.push({
+          type: "http",
+          name: "acp_session_hub",
+          url: endpoint.url,
+          headers: [{ name: "Authorization", value: `Bearer ${endpoint.token}` }],
+        });
+      } else {
+        servers.push({
+          name: "acp_session_hub",
+          command: process.execPath,
+          args: [this.stdioShimPath],
+          env: [
+            { name: "ACP_MCP_HUB_URL", value: endpoint.url },
+            { name: "ACP_MCP_SESSION_TOKEN", value: endpoint.token },
+          ],
+        });
+      }
     }
 
-    const extras: AcpExternalMcpServer[] = rt.config.extraMcpServersProvider?.(grant) ?? [];
+    const extras: AcpExternalMcpServer[] = [
+      ...(rt.config.extraMcpServersProvider?.(session) ?? []),
+      ...(extraFromCaller ?? []),
+    ];
     for (const ex of extras) {
       if (ex.transport === "http" && ex.url && rt.httpMcpSupported) {
         servers.push({
@@ -471,12 +481,12 @@ export class AcpClientManager implements AcpBackend {
   private async applyConfigOptions(
     rt: WorkerRuntime,
     sessionId: string,
-    grant: TurnGrant,
+    session: SessionSpec,
     availableOptions?: Array<{ id: string }>
   ): Promise<void> {
     const availableIds = new Set((availableOptions ?? []).map((o) => o.id));
-    const desiredMode = grant.agentMode ?? rt.config.defaultMode;
-    const desiredModel = grant.model ?? rt.config.defaultModel;
+    const desiredMode = session.agentMode ?? rt.config.defaultMode;
+    const desiredModel = session.model ?? rt.config.defaultModel;
 
     if (desiredMode && (availableIds.size === 0 || availableIds.has("mode"))) {
       try {
@@ -486,7 +496,7 @@ export class AcpClientManager implements AcpBackend {
           value: desiredMode,
         });
       } catch {
-        // Best-effort: some ACP workers reject unknown mode names
+        // Best-effort
       }
     }
 
@@ -617,7 +627,7 @@ export class AcpClientManager implements AcpBackend {
             rt.child.kill("SIGKILL");
           }
         } catch {
-          // Process already exited
+          // Already exited
         }
       }, 400).unref();
     }
@@ -627,18 +637,21 @@ export class AcpClientManager implements AcpBackend {
 function extractContentText(content: unknown): string {
   if (!content || typeof content !== "object") return "";
   const c = content as { type?: string; text?: string };
-  if (typeof c.text === "string") return c.text;
-  return "";
+  return typeof c.text === "string" ? c.text : "";
 }
 
 function buildPromptText(input: AcpTurnInput, systemPrompt?: string): string {
-  const parts: string[] = [RUNTIME_INPUT_PROVENANCE_PROTOCOL];
-  if (systemPrompt?.trim()) {
-    parts.push(`SYSTEM_INSTRUCTIONS:\n${systemPrompt.trim()}`);
+  const parts: string[] = [];
+  if (typeof input.prompt === "string") {
+    if (systemPrompt?.trim()) parts.push(`SYSTEM_INSTRUCTIONS:\n${systemPrompt.trim()}`);
+    parts.push(input.prompt);
+  } else {
+    parts.push(UNIVERSAL_PROVENANCE_PROTOCOL);
+    if (systemPrompt?.trim()) parts.push(`SYSTEM_INSTRUCTIONS:\n${systemPrompt.trim()}`);
+    parts.push(
+      `RUNTIME_TURN_ENVELOPE:\n\`\`\`json\n${JSON.stringify(input.prompt, null, 2)}\n\`\`\``
+    );
   }
-  parts.push(
-    `RUNTIME_TURN_ENVELOPE:\n\`\`\`json\n${JSON.stringify(input.envelope, null, 2)}\n\`\`\``
-  );
   if (input.extraInstruction?.trim()) {
     parts.push(`ADDITIONAL_RUNTIME_NOTE:\n${input.extraInstruction.trim()}`);
   }

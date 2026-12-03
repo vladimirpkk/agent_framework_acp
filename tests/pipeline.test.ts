@@ -1,12 +1,25 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { PermissionBroker } from "../src/acp/permission-broker.js";
-import type { ChannelGatewayPort, OwnerNotification, OwnerNotifyPort } from "../src/channel/types.js";
-import type { InboundMessageEvent, TurnGrant } from "../src/core/types.js";
-import { SessionMcpHub } from "../src/mcp/session-mcp-hub.js";
-import { DualTrackCoalescer, type CoalescedBatch } from "../src/pipeline/coalescer.js";
-import { TurnAcknowledgement, TurnOutputController } from "../src/pipeline/delivery.js";
-import { AbortError, MultiLaneSessionScheduler } from "../src/pipeline/scheduler.js";
+import {
+  AbortError,
+  mcpOkJson,
+  MultiLaneSessionScheduler,
+  PermissionBroker,
+  SessionMcpHub,
+} from "../src/kernel/index.js";
+import {
+  createChatPermissionEvaluator,
+  createOwnerNotifyApprover,
+  DualTrackCoalescer,
+  TurnAcknowledgement,
+  TurnOutputController,
+  type ChannelGatewayPort,
+  type CoalescedBatch,
+  type InboundMessageEvent,
+  type OwnerNotification,
+  type OwnerNotifyPort,
+  type TurnGrant,
+} from "../src/presets/chat-proxy/index.js";
 
 function makeGrant(overrides: Partial<TurnGrant> = {}): TurnGrant {
   return {
@@ -59,7 +72,7 @@ function makeInbound(msgId: string, text: string, chatId = "oc_1"): InboundMessa
 }
 
 describe("MultiLaneSessionScheduler", () => {
-  it("isolates interactive lane from a saturated observe lane and serializes same sessionKey", async () => {
+  it("isolates arbitrary lanes and serializes same sessionKey", async () => {
     const scheduler = new MultiLaneSessionScheduler({ interactive: 2, observe: 1, schedule: 1 });
 
     let releaseObserve!: () => void;
@@ -73,11 +86,9 @@ describe("MultiLaneSessionScheduler", () => {
     });
     await observeStarted;
 
-    // Interactive lane must complete immediately even though observe lane is at 100% capacity
     const interactiveRes = await scheduler.run("interactive", "sk_int", async () => "fast_ok");
     assert.equal(interactiveRes, "fast_ok");
 
-    // Same sessionKey runs strictly FIFO
     const order: string[] = [];
     const p1 = scheduler.run("interactive", "sk_fifo", async () => {
       await new Promise((r) => setTimeout(r, 25));
@@ -89,7 +100,6 @@ describe("MultiLaneSessionScheduler", () => {
     await Promise.all([p1, p2]);
     assert.deepEqual(order, ["first", "second"]);
 
-    // Queued observe task aborts cleanly via AbortSignal
     const ac = new AbortController();
     const queuedObs = scheduler.run("observe", "sk_obs_2", async () => "never", ac.signal);
     ac.abort();
@@ -179,7 +189,6 @@ describe("TurnOutputController, DeliveryFuse & TurnAcknowledgement", () => {
       },
     };
 
-    // Observation grant forbids direct_reply
     const obsCtrl = new TurnOutputController({
       traceId: "tr_obs",
       grant: makeGrant({
@@ -205,7 +214,6 @@ describe("TurnOutputController, DeliveryFuse & TurnAcknowledgement", () => {
       "observe_failed"
     );
 
-    // Interactive grant: dedup + DeliveryFuse timeout locks uncertain delivery
     const intCtrl = new TurnOutputController({
       traceId: "tr_int",
       grant: makeGrant(),
@@ -225,7 +233,6 @@ describe("TurnOutputController, DeliveryFuse & TurnAcknowledgement", () => {
     assert.equal(rDup.skippedReason, "duplicate_text_in_same_turn");
     assert.equal(sent.length, 1);
 
-    // Once >= 1 message is sent, even an error settles as "answered" (no error fallback!)
     assert.equal(
       intCtrl.settleDisposition({
         executionMode: "interactive",
@@ -236,7 +243,6 @@ describe("TurnOutputController, DeliveryFuse & TurnAcknowledgement", () => {
       "answered"
     );
 
-    // DeliveryFuse timeout on fresh turn sets deliveryUncertain -> fallback_suppressed
     const fuseCtrl = new TurnOutputController({
       traceId: "tr_fuse",
       grant: makeGrant(),
@@ -302,59 +308,57 @@ describe("TurnOutputController, DeliveryFuse & TurnAcknowledgement", () => {
   });
 });
 
-describe("SessionMcpHub & PermissionBroker", () => {
-  it("enforces Bearer auth, port-gated tools, and fail-closed unbound turn over loopback HTTP", async () => {
+describe("SessionMcpHub & Chat PermissionBridge", () => {
+  it("enforces Bearer auth, dynamic tool allowlist, and fail-closed unbound turn over loopback HTTP", async () => {
     const hub = new SessionMcpHub();
     await hub.start();
     try {
+      const calls: string[] = [];
       const ep = hub.registerSession({
         sessionUuid: "sess-1",
-        allowedOutputPorts: ["submit_draft", "whisper_owner"],
+        tools: [
+          {
+            definition: {
+              name: "custom_action",
+              description: "Any domain tool",
+              inputSchema: { type: "object", properties: { msg: { type: "string" } } },
+            },
+            handler: async (args) => {
+              calls.push(String(args.msg ?? ""));
+              return mcpOkJson({ ok: true });
+            },
+          },
+        ],
       });
 
-      // Missing auth -> 401
       const unauth = await fetch(`${ep.url}/tools`);
       assert.equal(unauth.status, 401);
 
-      // Valid auth -> only granted tools visible (no send_message!)
       const listResp = await fetch(`${ep.url}/tools`, {
         headers: { authorization: `Bearer ${ep.token}` },
       });
       assert.equal(listResp.status, 200);
       const { tools } = (await listResp.json()) as { tools: Array<{ name: string }> };
-      const names = tools.map((t) => t.name);
-      assert.ok(names.includes("submit_draft"));
-      assert.ok(names.includes("whisper_owner"));
-      assert.ok(!names.includes("send_message"));
+      assert.deepEqual(tools.map((t) => t.name), ["custom_action"]);
 
-      // Calling while no turn is bound -> fail-closed
+      // Fail-closed before bindTurn
       const unbound = await fetch(`${ep.url}/call`, {
         method: "POST",
         headers: {
           authorization: `Bearer ${ep.token}`,
           "content-type": "application/json",
         },
-        body: JSON.stringify({ name: "submit_draft", arguments: { text: "hi" } }),
+        body: JSON.stringify({ name: "custom_action", arguments: { msg: "hi" } }),
       });
       const unboundData = (await unbound.json()) as { isError?: boolean; content: Array<{ text: string }> };
       assert.equal(unboundData.isError, true);
       assert.ok(unboundData.content[0]?.text.includes("no_active_turn_bound"));
 
-      // Bind turn and invoke via standard MCP JSON-RPC 2.0 HTTP
-      const drafts: string[] = [];
       hub.bindTurn("sess-1", {
         traceId: "tr_1",
         sessionKey: "sk_1",
         sessionUuid: "sess-1",
-        chatId: "oc_1",
-        anchor: "main",
-        grant: makeGrant({ allowedOutputPorts: ["submit_draft", "whisper_owner"] }),
-        onSendMessage: async () => ({ ok: false, error: "not_allowed" }),
-        onSubmitDraft: async ({ text }) => {
-          drafts.push(text);
-          return { ok: true, draftId: "draft_1" };
-        },
-        onWhisperOwner: async () => ({ ok: true }),
+        agent: "codex",
       });
 
       const rpcResp = await fetch(ep.url, {
@@ -367,18 +371,18 @@ describe("SessionMcpHub & PermissionBroker", () => {
           jsonrpc: "2.0",
           id: 7,
           method: "tools/call",
-          params: { name: "submit_draft", arguments: { text: "Draft via MCP" } },
+          params: { name: "custom_action", arguments: { msg: "via-rpc" } },
         }),
       });
       const rpcJson = (await rpcResp.json()) as { result: { isError?: boolean } };
       assert.equal(rpcJson.result.isError, undefined);
-      assert.deepEqual(drafts, ["Draft via MCP"]);
+      assert.deepEqual(calls, ["via-rpc"]);
     } finally {
       await hub.stop();
     }
   });
 
-  it("auto-denies writes for read-only profiles and supports async owner approval cards", async () => {
+  it("bridges chat profiles & OwnerNotifyPort onto kernel PermissionBroker", async () => {
     const cards: OwnerNotification[] = [];
     const ownerNotify: OwnerNotifyPort = {
       async notify(n) {
@@ -388,52 +392,62 @@ describe("SessionMcpHub & PermissionBroker", () => {
       async updateCard() {},
     };
 
-    const broker = new PermissionBroker({ ownerNotify, approvalTimeoutMs: 500 });
+    const broker = new PermissionBroker({
+      approver: createOwnerNotifyApprover(ownerNotify),
+      approvalTimeoutMs: 500,
+    });
     const options = [
       { optionId: "opt_allow", kind: "allow_once", name: "Allow" },
       { optionId: "opt_deny", kind: "reject_once", name: "Deny" },
     ];
 
-    // 1. Framework MCP tool auto-allowed even in rd_ro
-    const hubRes = await broker.handleRequest({
-      workerId: "agy",
-      acpSessionId: "s1",
-      sessionKey: "sk1",
-      traceId: "tr1",
-      grant: makeGrant({ profile: "rd_ro" }),
-      toolTitle: "personal_agent_hub/send_message",
-      options,
-    });
+    const roEval = createChatPermissionEvaluator(makeGrant({ profile: "rd_ro" }), true);
+    const hubRes = await broker.handleRequest(
+      {
+        workerId: "agy",
+        acpSessionId: "s1",
+        sessionKey: "sk1",
+        traceId: "tr1",
+        session: { sessionKey: "sk1", agent: "agy" },
+        toolTitle: "acp_session_hub/send_message",
+        options,
+      },
+      roEval
+    );
     assert.deepEqual(hubRes.outcome, { outcome: "selected", optionId: "opt_allow" });
 
-    // 2. Shell/write tool auto-denied in rd_ro
-    const roDeny = await broker.handleRequest({
-      workerId: "agy",
-      acpSessionId: "s1",
-      sessionKey: "sk1",
-      traceId: "tr1",
-      grant: makeGrant({ profile: "rd_ro" }),
-      toolTitle: "run_command rm -rf",
-      toolKind: "execute",
-      options,
-    });
+    const roDeny = await broker.handleRequest(
+      {
+        workerId: "agy",
+        acpSessionId: "s1",
+        sessionKey: "sk1",
+        traceId: "tr1",
+        session: { sessionKey: "sk1", agent: "agy" },
+        toolTitle: "run_command rm -rf",
+        toolKind: "execute",
+        options,
+      },
+      roEval
+    );
     assert.deepEqual(roDeny.outcome, { outcome: "selected", optionId: "opt_deny" });
 
-    // 3. Destructive tool in owner profile asks owner & resolves on callback
-    const pendingPromise = broker.handleRequest({
-      workerId: "agy",
-      acpSessionId: "s1",
-      sessionKey: "sk1",
-      traceId: "tr2",
-      grant: makeGrant({ profile: "owner" }),
-      toolTitle: "edit_file config.yaml",
-      toolKind: "edit",
-      options,
-    });
+    const ownerEval = createChatPermissionEvaluator(makeGrant({ profile: "owner" }), true);
+    const pendingPromise = broker.handleRequest(
+      {
+        workerId: "agy",
+        acpSessionId: "s1",
+        sessionKey: "sk1",
+        traceId: "tr2",
+        session: { sessionKey: "sk1", agent: "agy" },
+        toolTitle: "edit_file config.yaml",
+        toolKind: "edit",
+        options,
+      },
+      ownerEval
+    );
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(cards.length, 1);
-    const reqId = cards[0]!.permissionRequestId!;
-    assert.equal(broker.resolveApproval(reqId, "opt_allow"), true);
+    assert.equal(broker.resolveApproval(cards[0]!.permissionRequestId!, "opt_allow"), true);
     const ownerRes = await pendingPromise;
     assert.deepEqual(ownerRes.outcome, { outcome: "selected", optionId: "opt_allow" });
   });

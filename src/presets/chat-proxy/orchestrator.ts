@@ -1,0 +1,954 @@
+import { randomUUID } from "node:crypto";
+import type { PermissionBroker } from "../../kernel/permission-broker.js";
+import type { SessionRuntime, SessionRuntimeSnapshot } from "../../kernel/session-runtime.js";
+import type { KernelJobRecord, SessionRecord } from "../../kernel/session-store.js";
+import type { AcpPastSessionSummary, SessionTool } from "../../kernel/types.js";
+import { ChatProxyStore, type DraftOutboxRow, type DraftStatus } from "./chat-store.js";
+import {
+  buildChatSessionTools,
+  createChatPermissionEvaluator,
+} from "./chat-tools.js";
+import { DualTrackCoalescer, type CoalescedBatch, type CoalescerConfig } from "./coalescer.js";
+import {
+  DeliveryFuseError,
+  TurnAcknowledgement,
+  TurnOutputController,
+} from "./delivery.js";
+import { PolicyEngine, type PolicyConfig, type PolicyEvalContext } from "./policy-engine.js";
+import { buildChatTurnEnvelope } from "./provenance.js";
+import {
+  buildChatSessionKey,
+  type ChannelGatewayPort,
+  type ControlActionEvent,
+  type GatewayEvent,
+  type InboundMessageEvent,
+  type OutboundMessage,
+  type OwnerNotifyPort,
+  type PersonalPrincipal,
+  type TurnGrant,
+  type TurnSummary,
+} from "./types.js";
+
+export interface ChatProxyOrchestratorOptions {
+  /** Layer 1 universal ACP SessionRuntime kernel. */
+  runtime: SessionRuntime;
+  gateway: ChannelGatewayPort;
+  policy: PolicyEngine;
+  chatStore?: ChatProxyStore;
+  ownerNotify?: OwnerNotifyPort;
+  permissionBroker?: PermissionBroker;
+  coalescerConfig?: CoalescerConfig;
+  ackReactionEmoji?: string;
+  deliveryFuseMs?: number;
+  maxDirectMessagesPerTurn?: number;
+  dedupeTtlMs?: number;
+  draftTtlMs?: number;
+  fallbackReplyText?: string;
+  schedulePollIntervalMs?: number;
+  scheduleLeaseMs?: number;
+  onRecordState?: (args: {
+    traceId: string;
+    chatId: string;
+    anchor: string;
+    key: string;
+    value: Record<string, unknown>;
+    summary?: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  extraToolsProvider?: (grant: TurnGrant) => SessionTool[];
+  onTurnSettled?: (summary: TurnSummary) => void;
+}
+
+export interface ChatProxySnapshot extends SessionRuntimeSnapshot {
+  policyRevision: string;
+  coalescer: { interactiveBuckets: number; observationBuckets: number };
+  pendingDrafts: number;
+}
+
+/**
+ * Layer 2 Official Chat / Personal Proxy Preset built cleanly on top of `SessionRuntime`.
+ *
+ * Responsibilities (strictly chat-domain):
+ * - Gateway ingress -> Default-Deny PolicyEngine -> DualTrackCoalescer -> OwnerYield
+ * - Plugging chat MCP tools (`send_message`, `submit_draft`, `whisper_owner`, `get_context`)
+ *   and chat `PermissionEvaluator` into `SessionRuntime.runTurn(...)`
+ * - DraftOutbox atomic CAS approval flow + DeliveryFuse + flicker-free TurnAcknowledgement
+ * - Scheduled job live re-authorization
+ */
+export class ChatProxyOrchestrator {
+  readonly runtime: SessionRuntime;
+  readonly chatStore: ChatProxyStore;
+  readonly coalescer: DualTrackCoalescer;
+
+  private readonly instanceId = `chat_${randomUUID().slice(0, 8)}`;
+  private readonly dedupeKeysByEvent = new WeakMap<InboundMessageEvent, string>();
+  private readonly yieldedKeys = new Set<string>();
+  private scheduleTimer?: ReturnType<typeof setInterval>;
+  private started = false;
+
+  constructor(private readonly opts: ChatProxyOrchestratorOptions) {
+    this.runtime = opts.runtime;
+    this.chatStore = opts.chatStore ?? new ChatProxyStore(opts.runtime.store);
+    this.coalescer = new DualTrackCoalescer(
+      {
+        onDispatch: async (batch) => {
+          await this.executeCoalescedBatch(batch);
+        },
+        onDeferred: async (batch, delayMs, reason) => {
+          this.runtime.store.createJob({
+            kind: "deferred_observe",
+            targetKey: `${batch.chatId}:${batch.anchor}`,
+            agent: batch.grant.agent,
+            payload: {
+              accountId: batch.principal.accountId,
+              chatId: batch.chatId,
+              anchor: batch.anchor,
+              reason,
+              events: batch.events,
+            },
+            runAtMs: Date.now() + Math.max(100, delayMs),
+          });
+        },
+      },
+      opts.coalescerConfig
+    );
+  }
+
+  async start(): Promise<void> {
+    if (this.started) return;
+    this.started = true;
+    await this.runtime.start();
+    await this.opts.gateway.start((event) => this.handleGatewayEvent(event));
+
+    const pollMs = this.opts.schedulePollIntervalMs ?? 0;
+    if (pollMs > 0) {
+      this.scheduleTimer = setInterval(() => {
+        void this.runDueSchedulesOnce();
+      }, pollMs);
+      this.scheduleTimer.unref();
+    }
+  }
+
+  async stop(): Promise<void> {
+    if (!this.started) return;
+    this.started = false;
+    if (this.scheduleTimer) {
+      clearInterval(this.scheduleTimer);
+      this.scheduleTimer = undefined;
+    }
+    this.coalescer.stop();
+    await this.opts.gateway.stop();
+    await this.runtime.stop();
+  }
+
+  async handleGatewayEvent(event: GatewayEvent): Promise<void> {
+    try {
+      if (event.type === "owner.activity") {
+        await this.handleOwnerYield(event.accountId, event.chatId, event.anchor);
+        return;
+      }
+      if (event.type === "control.action") {
+        await this.handleControlAction(event);
+        return;
+      }
+      await this.handleInboundMessage(event);
+    } finally {
+      if (this.opts.gateway.ackEvent) {
+        await this.opts.gateway.ackEvent(event.seq).catch(() => undefined);
+      }
+    }
+  }
+
+  async handleOwnerYield(accountId: string, chatId: string, anchor: string): Promise<{
+    cancelledBufferedEvents: number;
+    abortedTurns: number;
+    supersededDrafts: number;
+  }> {
+    const cancelledBufferedEvents = this.coalescer.cancelObservation(accountId, chatId, anchor);
+
+    const yieldScope = `${accountId}:${chatId}:${anchor}`;
+    this.yieldedKeys.add(yieldScope);
+
+    const abortedTurns = this.runtime.cancelWhere((state) => {
+      const m = state.session.metadata;
+      return (
+        m?.executionMode === "observation" &&
+        m?.accountId === accountId &&
+        m?.chatId === chatId &&
+        m?.anchor === anchor
+      );
+    });
+
+    const superseded = this.chatStore.supersedePendingDraftsByOwner(chatId, anchor);
+    for (const d of superseded) {
+      if (d.ownerCardMsgId) {
+        await this.opts.ownerNotify?.updateCard?.(
+          d.ownerCardMsgId,
+          "✋ 主人已亲自回复，草稿已自动作废"
+        );
+      }
+    }
+
+    return {
+      cancelledBufferedEvents,
+      abortedTurns,
+      supersededDrafts: superseded.length,
+    };
+  }
+
+  async runDueSchedulesOnce(nowMs = Date.now()): Promise<number> {
+    const leaseMs = this.opts.scheduleLeaseMs ?? 60_000;
+    const dueJobs = this.runtime.store.claimDueJobs(this.instanceId, leaseMs, 5, nowMs);
+    let processed = 0;
+    for (const job of dueJobs) {
+      processed += 1;
+      await this.executeScheduleJob(job, leaseMs);
+    }
+    return processed;
+  }
+
+  // -------------------- Admin / Console Helpers --------------------
+
+  getSnapshot(): ChatProxySnapshot {
+    return {
+      ...this.runtime.getSnapshot(),
+      policyRevision: this.opts.policy.getPolicyRevision(),
+      coalescer: this.coalescer.getPendingStats(),
+      pendingDrafts: this.chatStore.listDrafts("pending", 500).length,
+    };
+  }
+
+  updatePolicy(nextConfig: PolicyConfig): string {
+    return this.opts.policy.updateConfig(nextConfig);
+  }
+
+  simulatePolicy(event: InboundMessageEvent, ctx: PolicyEvalContext) {
+    return this.opts.policy.simulate(event, ctx);
+  }
+
+  cancelTurn(traceIdOrSessionKey: string): boolean {
+    return this.runtime.cancelTurn(traceIdOrSessionKey);
+  }
+
+  async listPastSessions(workerId: string, cwd?: string): Promise<AcpPastSessionSummary[]> {
+    return this.runtime.listPastSessions(workerId, cwd);
+  }
+
+  attachPastSession(args: {
+    accountId: string;
+    chatId: string;
+    anchor: string;
+    mode: TurnGrant["executionMode"];
+    profile: string;
+    agent: string;
+    acpSessionId: string;
+  }): SessionRecord {
+    const policyRevision = this.opts.policy.getPolicyRevision();
+    const sessionKey = buildChatSessionKey({
+      accountId: args.accountId,
+      chatId: args.chatId,
+      anchor: args.anchor,
+      mode: args.mode,
+      profile: args.profile,
+      agent: args.agent,
+      policyRevision,
+    });
+    this.chatStore.setTopicPresence(args.accountId, args.chatId, args.anchor, true);
+    return this.runtime.attachPastSession({
+      sessionKey,
+      agent: args.agent,
+      acpSessionId: args.acpSessionId,
+      revision: policyRevision,
+      metadata: {
+        accountId: args.accountId,
+        chatId: args.chatId,
+        anchor: args.anchor,
+        executionMode: args.mode,
+        profile: args.profile,
+      },
+    });
+  }
+
+  listDrafts(status?: DraftStatus, limit = 50): DraftOutboxRow[] {
+    return this.chatStore.listDrafts(status, limit);
+  }
+
+  listSessions(limit = 50): SessionRecord[] {
+    return this.runtime.listSessions(limit);
+  }
+
+  // -------------------- Internal Flow --------------------
+
+  private async handleInboundMessage(event: InboundMessageEvent): Promise<void> {
+    if (event.flags.isGatewayEcho) return;
+
+    if (event.sender.isSelfAccount && !event.conversation.isSelfChat) {
+      const cmd = this.opts.policy.extractMatchingCommand(event.message.content);
+      if (!cmd) {
+        await this.handleOwnerYield(event.accountId, event.message.chatId, event.message.anchor);
+        return;
+      }
+    }
+
+    const topicPresence = this.chatStore.hasTopicPresence(
+      event.accountId,
+      event.message.chatId,
+      event.message.anchor
+    );
+    const { principal, grant } = this.opts.policy.evaluate(event, { topicPresence });
+    if (grant.verdict !== "allow") return;
+
+    const sessionKey = buildChatSessionKey({
+      accountId: event.accountId,
+      chatId: event.message.chatId,
+      anchor: event.message.anchor,
+      mode: grant.executionMode,
+      profile: grant.profile,
+      agent: grant.agent,
+      policyRevision: grant.policyRevision,
+    });
+
+    const dedupeKey = `${event.accountId}:${event.message.chatId}:${event.message.msgId}`;
+    const claimed = this.runtime.store.claimInput(
+      dedupeKey,
+      sessionKey,
+      this.opts.dedupeTtlMs ?? 10 * 60 * 1000,
+      event.eventTimeMs
+    );
+    if (!claimed) return;
+    this.dedupeKeysByEvent.set(event, dedupeKey);
+
+    this.coalescer.enqueue(event, principal, grant);
+  }
+
+  private async handleControlAction(event: ControlActionEvent): Promise<void> {
+    const payload = event.payload;
+
+    if (event.action === "turn.break") {
+      const target =
+        typeof payload.traceId === "string"
+          ? payload.traceId
+          : typeof payload.sessionKey === "string"
+            ? payload.sessionKey
+            : "";
+      if (target) this.cancelTurn(target);
+      return;
+    }
+
+    if (event.action === "permission.respond") {
+      const requestId = typeof payload.requestId === "string" ? payload.requestId : "";
+      const optionId =
+        typeof payload.optionId === "string"
+          ? payload.optionId
+          : typeof payload.decision === "string"
+            ? payload.decision
+            : "";
+      if (requestId && optionId) {
+        this.opts.permissionBroker?.resolveApproval(requestId, optionId);
+      }
+      return;
+    }
+
+    if (event.action === "draft.reject") {
+      const draftId = typeof payload.draftId === "string" ? payload.draftId : "";
+      if (!draftId) return;
+      const draft = this.chatStore.getDraft(draftId);
+      if (this.chatStore.rejectDraft(draftId) && draft?.ownerCardMsgId) {
+        await this.opts.ownerNotify?.updateCard?.(draft.ownerCardMsgId, "🗑️ 草稿已丢弃");
+      }
+      return;
+    }
+
+    if (event.action === "draft.approve" || event.action === "draft.edit_and_send") {
+      const draftId = typeof payload.draftId === "string" ? payload.draftId : "";
+      if (!draftId) return;
+      const editedText =
+        event.action === "draft.edit_and_send" && typeof payload.text === "string"
+          ? payload.text
+          : undefined;
+
+      const claimed = this.chatStore.claimDraftForSending(draftId, editedText);
+      if (!claimed) return;
+
+      const fuseMs = this.opts.deliveryFuseMs ?? 60_000;
+      const ac = new AbortController();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const res = await Promise.race([
+          this.opts.gateway.sendMessage(
+            {
+              chatId: claimed.chatId,
+              anchor: claimed.anchor,
+              quoteId: claimed.replyToMsgId,
+              replyMode: claimed.replyToMsgId ? "quote" : "plain",
+              text: claimed.text,
+              idempotencyKey: `draft:${claimed.draftId}`,
+              markAgentSent: true,
+            },
+            ac.signal
+          ),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              ac.abort();
+              reject(new DeliveryFuseError(`draft_delivery_fuse_exceeded (${fuseMs}ms)`));
+            }, fuseMs);
+          }),
+        ]);
+
+        if (res.delivered) {
+          const sentMsgId = res.msgId ?? `sent_${claimed.draftId}`;
+          this.chatStore.markDraftSent(claimed.draftId, sentMsgId);
+          this.chatStore.recordDelivery({
+            chatId: claimed.chatId,
+            anchor: claimed.anchor,
+            sessionKey: `draft:${claimed.draftId}`,
+            sentMsgId,
+            summary: claimed.text.slice(0, 300),
+            createdAtMs: Date.now(),
+          });
+          if (claimed.ownerCardMsgId) {
+            await this.opts.ownerNotify?.updateCard?.(
+              claimed.ownerCardMsgId,
+              `✅ 已发送 (msgId: ${sentMsgId})`
+            );
+          }
+        } else {
+          const retryable = Boolean(res.notDelivered);
+          this.chatStore.markDraftFailed(claimed.draftId, retryable);
+          if (claimed.ownerCardMsgId) {
+            await this.opts.ownerNotify?.updateCard?.(
+              claimed.ownerCardMsgId,
+              retryable
+                ? `⚠️ 发送失败（确认未送达，可重试）: ${res.errorCode ?? "error"}`
+                : `⚠️ 发送状态不确定（已锁定防重复发送）: ${res.errorCode ?? "uncertain"}`
+            );
+          }
+        }
+      } catch (err) {
+        this.chatStore.markDraftFailed(claimed.draftId, false);
+        if (claimed.ownerCardMsgId) {
+          await this.opts.ownerNotify?.updateCard?.(
+            claimed.ownerCardMsgId,
+            `⚠️ 发送超时/状态不确定（已锁定防重发）: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+  }
+
+  private async executeCoalescedBatch(batch: CoalescedBatch): Promise<TurnSummary> {
+    const lastEvent = batch.events[batch.events.length - 1]!;
+    const traceId = lastEvent.traceId || `tr_${randomUUID().slice(0, 12)}`;
+    const grant = batch.grant;
+    const sessionKey = buildChatSessionKey({
+      accountId: batch.principal.accountId,
+      chatId: batch.chatId,
+      anchor: batch.anchor,
+      mode: grant.executionMode,
+      profile: grant.profile,
+      agent: grant.agent,
+      policyRevision: grant.policyRevision,
+    });
+    const yieldScope = `${batch.principal.accountId}:${batch.chatId}:${batch.anchor}`;
+    this.yieldedKeys.delete(yieldScope);
+
+    const dedupeKeys = batch.events
+      .map((ev) => this.dedupeKeysByEvent.get(ev))
+      .filter((k): k is string => Boolean(k));
+    const markAllSideEffect = () => {
+      for (const k of dedupeKeys) this.runtime.store.markInputSideEffectPossible(k);
+    };
+
+    const outputCtrl = new TurnOutputController({
+      traceId,
+      grant,
+      maxDirectMessages: this.opts.maxDirectMessagesPerTurn,
+      deliveryFuseMs: this.opts.deliveryFuseMs,
+      verifyBeforeDeliver: () => {
+        if (this.opts.policy.getPolicyRevision() !== grant.policyRevision) {
+          return "policy_revision_changed_before_delivery";
+        }
+        if (grant.executionMode === "observation" && this.yieldedKeys.has(yieldScope)) {
+          return "owner_yielded_before_delivery";
+        }
+        return null;
+      },
+    });
+
+    const ack = new TurnAcknowledgement(
+      this.opts.gateway,
+      this.opts.ackReactionEmoji ?? "THINKING",
+      !grant.stealth
+    );
+
+    const chatTools = buildChatSessionTools({
+      grant,
+      onSendMessage: async (args) => {
+        markAllSideEffect();
+        const msg: OutboundMessage = {
+          chatId: batch.chatId,
+          anchor: batch.anchor,
+          quoteId: args.quoteMsgId ?? lastEvent.message.msgId,
+          replyMode: args.replyMode ?? (batch.anchor !== "main" ? "thread" : "quote"),
+          format: args.format ?? "text",
+          text: args.text,
+          imagePath: args.imagePath,
+          filePath: args.filePath,
+          idempotencyKey: `${traceId}:send:${outputCtrl.getStats().attemptedCount + 1}`,
+          markAgentSent: true,
+        };
+        const res = await outputCtrl.sendDirect(this.opts.gateway, msg);
+        if (res.ok && !res.skippedReason) {
+          const sentId = res.msgId ?? `sent_${traceId}_${outputCtrl.getStats().sentCount}`;
+          this.chatStore.recordDelivery({
+            chatId: batch.chatId,
+            anchor: batch.anchor,
+            sessionKey,
+            sentMsgId: sentId,
+            summary: args.text.slice(0, 300),
+            createdAtMs: Date.now(),
+          });
+          if (grant.executionMode === "interactive") {
+            this.chatStore.setTopicPresence(
+              batch.principal.accountId,
+              batch.chatId,
+              batch.anchor,
+              true
+            );
+          }
+        }
+        return res;
+      },
+      onSubmitDraft: async (args) => {
+        if (!outputCtrl.hasPort("submit_draft")) {
+          return { ok: false, error: "port_not_granted:submit_draft" };
+        }
+        if (this.opts.policy.getPolicyRevision() !== grant.policyRevision) {
+          return { ok: false, error: "policy_revision_changed_before_delivery" };
+        }
+        if (this.yieldedKeys.has(yieldScope)) {
+          return { ok: false, error: "owner_yielded_before_delivery" };
+        }
+        markAllSideEffect();
+        const draft = this.chatStore.createDraft({
+          traceId,
+          chatId: batch.chatId,
+          anchor: batch.anchor,
+          replyToMsgId: args.replyToMsgId ?? lastEvent.message.msgId,
+          policyRevision: grant.policyRevision,
+          text: args.text,
+          reason: args.reason,
+          ttlMs: this.opts.draftTtlMs,
+        });
+        const jumpUrl = await this.opts.gateway
+          .getMessageLink?.(batch.chatId, draft.replyToMsgId ?? lastEvent.message.msgId)
+          .catch(() => undefined);
+        if (this.opts.ownerNotify) {
+          const notifyRes = await this.opts.ownerNotify.notify({
+            kind: "draft_approval",
+            title: `建议回复草稿 (${batch.events[0]?.conversation.name ?? batch.chatId})`,
+            body: `${args.reason ? `原因: ${args.reason}\n\n` : ""}${args.text}`,
+            traceId,
+            jumpUrl,
+            draftId: draft.draftId,
+            actions: [
+              { id: "approve", label: "直接发送", style: "primary" },
+              { id: "edit", label: "编辑后发送", style: "default" },
+              { id: "reject", label: "丢弃", style: "danger" },
+            ],
+          });
+          if (notifyRes.cardMsgId) {
+            this.chatStore.setDraftOwnerCard(draft.draftId, notifyRes.cardMsgId);
+          }
+        }
+        outputCtrl.recordDraftSubmitted(draft.draftId);
+        return { ok: true, draftId: draft.draftId };
+      },
+      onWhisperOwner: async (args) => {
+        if (!outputCtrl.hasPort("whisper_owner")) {
+          return { ok: false, error: "port_not_granted:whisper_owner" };
+        }
+        if (this.opts.policy.getPolicyRevision() !== grant.policyRevision) {
+          return { ok: false, error: "policy_revision_changed_before_delivery" };
+        }
+        markAllSideEffect();
+        const jumpUrl = await this.opts.gateway
+          .getMessageLink?.(batch.chatId, lastEvent.message.msgId)
+          .catch(() => undefined);
+        await this.opts.ownerNotify?.notify({
+          kind: "whisper",
+          title: args.title ?? `私信提醒 (${batch.events[0]?.conversation.name ?? batch.chatId})`,
+          body: args.text,
+          traceId,
+          jumpUrl,
+        });
+        outputCtrl.recordWhisperSent();
+        return { ok: true };
+      },
+      onRecordState: async (args) => {
+        if (!outputCtrl.hasPort("record_state")) {
+          return { ok: false, error: "port_not_granted:record_state" };
+        }
+        if (this.opts.onRecordState) {
+          const res = await this.opts.onRecordState({
+            traceId,
+            chatId: batch.chatId,
+            anchor: batch.anchor,
+            ...args,
+          });
+          if (!res.ok) return res;
+        }
+        outputCtrl.recordStateWritten();
+        return { ok: true };
+      },
+      onGetContext: this.opts.gateway.queryContext
+        ? async (args) =>
+            this.opts.gateway.queryContext!({
+              chatId: batch.chatId,
+              anchor: batch.anchor,
+              cursor: args.cursor,
+              limit: args.limit,
+              messageId: args.messageId,
+            })
+        : undefined,
+    });
+
+    const extraTools = this.opts.extraToolsProvider?.(grant) ?? [];
+
+    // Delegate core execution to Layer 1 universal `SessionRuntime`!
+    const execResult = await this.runtime.runTurn({
+      traceId,
+      session: {
+        sessionKey,
+        agent: grant.agent,
+        lane: grant.lane,
+        model: grant.model,
+        agentMode: grant.agentMode,
+        revision: grant.policyRevision,
+        metadata: {
+          accountId: batch.principal.accountId,
+          chatId: batch.chatId,
+          anchor: batch.anchor,
+          executionMode: grant.executionMode,
+          profile: grant.profile,
+          browser: grant.browser,
+          memoryScopes: grant.memoryScopes,
+        },
+      },
+      tools: [...chatTools, ...extraTools],
+      permissionEvaluator: createChatPermissionEvaluator(grant, Boolean(this.opts.ownerNotify)),
+      hooks: {
+        beforeExecute: async () => {
+          if (this.opts.policy.getPolicyRevision() !== grant.policyRevision) {
+            return { proceed: false, reason: "policy_stale" };
+          }
+          if (!grant.stealth) {
+            await ack.setAnchor(lastEvent.message.msgId);
+          }
+          return { proceed: true };
+        },
+        buildPrompt: async ({ existingSession, handle, signal }) => {
+          let historyNotes: Array<{
+            text: string;
+            timestampMs: number;
+            actorId: string;
+            actorName?: string;
+          }> = [];
+          let ledgerNotes: Array<{ summary: string; createdAtMs: number; sentMsgId: string }> = [];
+
+          if (!existingSession || handle.rebuilt) {
+            if (this.opts.gateway.queryContext) {
+              try {
+                const page = await this.opts.gateway.queryContext(
+                  { chatId: batch.chatId, anchor: batch.anchor, limit: 10 },
+                  signal
+                );
+                const currentIds = new Set(batch.events.map((e) => e.message.msgId));
+                historyNotes = page.messages
+                  .filter((m) => !currentIds.has(m.msgId))
+                  .map((m) => ({
+                    text: m.text,
+                    timestampMs: m.timestampMs,
+                    actorId: m.senderId,
+                    actorName: m.senderName,
+                  }));
+              } catch {
+                // Best-effort history bootstrap
+              }
+            }
+            ledgerNotes = this.chatStore
+              .listRecentDeliveries(batch.chatId, batch.anchor, 5)
+              .map((d) => ({
+                summary: d.summary,
+                createdAtMs: d.createdAtMs,
+                sentMsgId: d.sentMsgId,
+              }));
+          }
+
+          return buildChatTurnEnvelope({
+            traceId,
+            sessionKey,
+            grant,
+            principal: batch.principal,
+            events: batch.events,
+            historyNotes,
+            ledgerNotes,
+          });
+        },
+        afterAcpTurn: async () => {
+          const stats = outputCtrl.getStats();
+          if (
+            grant.requireReply &&
+            stats.sentCount === 0 &&
+            !stats.deliveryUncertain &&
+            outputCtrl.hasPort("direct_reply") &&
+            this.opts.policy.getPolicyRevision() === grant.policyRevision
+          ) {
+            return {
+              retryInstruction:
+                "COMPLETION_GUARD: You finished without calling `send_message`. Please call `send_message` now to deliver your concise reply to the user.",
+            };
+          }
+          return undefined;
+        },
+        onFinally: async () => {
+          await ack.clear();
+        },
+      },
+    });
+
+    const policyStale = execResult.status === "aborted_pre_run" && execResult.abortReason === "policy_stale";
+    const wasCancelled = execResult.status === "cancelled";
+    const isError = execResult.status === "failed";
+
+    const disposition = outputCtrl.settleDisposition({
+      executionMode: grant.executionMode,
+      isError,
+      wasCancelled,
+      policyStale,
+    });
+
+    if (disposition === "fallback" && !grant.stealth && this.opts.fallbackReplyText) {
+      await outputCtrl.sendDirect(this.opts.gateway, {
+        chatId: batch.chatId,
+        anchor: batch.anchor,
+        quoteId: lastEvent.message.msgId,
+        replyMode: "quote",
+        text: this.opts.fallbackReplyText,
+        idempotencyKey: `${traceId}:fallback`,
+        markAgentSent: true,
+      });
+    }
+
+    outputCtrl.close();
+
+    if (wasCancelled || isError || policyStale) {
+      for (const k of dedupeKeys) {
+        this.runtime.store.releaseInputIfNoSideEffect(k);
+      }
+    }
+
+    const finalStats = outputCtrl.getStats();
+    const summary: TurnSummary = {
+      traceId,
+      sessionKey,
+      sessionUuid: execResult.sessionUuid,
+      agent: grant.agent,
+      acpSessionId: execResult.acpSessionId,
+      executionMode: grant.executionMode,
+      disposition,
+      sentCount: finalStats.sentCount,
+      draftIds: finalStats.draftIds,
+      whisperCount: finalStats.whisperCount,
+      durationMs: execResult.durationMs,
+      error: execResult.error,
+    };
+
+    this.opts.onTurnSettled?.(summary);
+    return summary;
+  }
+
+  private async executeScheduleJob(job: KernelJobRecord, leaseMs: number): Promise<void> {
+    const chatId =
+      typeof job.payload.chatId === "string"
+        ? job.payload.chatId
+        : job.targetKey.split(":")[0] ?? job.targetKey;
+    const anchor =
+      typeof job.payload.anchor === "string"
+        ? job.payload.anchor
+        : job.targetKey.split(":")[1] ?? "main";
+
+    if (this.opts.gateway.getChatMeta) {
+      try {
+        const meta = await this.opts.gateway.getChatMeta(chatId);
+        if (!meta.exists) {
+          this.runtime.store.pauseJob(job.jobId, job.fencingToken, "system", "chat_unavailable");
+          await this.opts.ownerNotify?.notify({
+            kind: "alert",
+            title: `定时任务已自动暂停 (${job.jobId})`,
+            body: `目标会话 ${chatId} 已不可用或不存在，系统已暂停该任务。`,
+            traceId: `sched_${job.jobId}`,
+          });
+          return;
+        }
+      } catch {
+        // Proceed to policy re-auth on transient metadata error
+      }
+    }
+
+    const ownerId = this.opts.policy.getConfig().ownerIds[0] ?? "owner";
+    const accountId = typeof job.payload.accountId === "string" ? job.payload.accountId : "default";
+    const syntheticEvent: InboundMessageEvent = {
+      type: "message.received",
+      seq: 0,
+      traceId: `sched_${job.jobId}_${job.fencingToken}`,
+      source: "live",
+      accountId,
+      eventTimeMs: Date.now(),
+      message: {
+        msgId: `sched_${job.jobId}_${job.fencingToken}`,
+        chatId,
+        chatType: "group",
+        scope: anchor === "main" ? "chat" : "topic",
+        anchor,
+        msgType: "text",
+        content: typeof job.payload.prompt === "string" ? job.payload.prompt : "scheduled check",
+      },
+      sender: { id: ownerId, isSelfAccount: true, isBot: false, isExternal: false },
+      conversation: { isExternal: false, isSelfChat: chatId === "self" },
+      flags: { atMe: false, isGatewayEcho: false },
+    };
+
+    const evalRes = this.opts.policy.evaluate(syntheticEvent, { topicPresence: false });
+    if (evalRes.grant.verdict !== "allow") {
+      this.runtime.store.pauseJob(
+        job.jobId,
+        job.fencingToken,
+        "system",
+        `policy_revoked:${evalRes.grant.ruleName}`
+      );
+      await this.opts.ownerNotify?.notify({
+        kind: "alert",
+        title: `定时任务权限已失效 (${job.jobId})`,
+        body: `当前规则已不再允许对 ${chatId} 执行任务 (${evalRes.grant.ruleName})，系统已自动暂停。`,
+        traceId: syntheticEvent.traceId,
+      });
+      return;
+    }
+
+    const occurrenceToken = `${job.jobId}:${job.fencingToken}`;
+    if (!this.runtime.store.markJobConsumed(job.jobId, job.fencingToken, occurrenceToken)) return;
+
+    const heartbeat = setInterval(() => {
+      this.runtime.store.renewJobLease(job.jobId, job.fencingToken, leaseMs);
+    }, Math.max(500, Math.floor(leaseMs / 2)));
+    heartbeat.unref();
+
+    const grant: TurnGrant = {
+      ...evalRes.grant,
+      executionMode: "scheduled",
+      lane: "schedule",
+      agent: job.agent || evalRes.grant.agent,
+      stealth: true,
+      requireReply: false,
+    };
+
+    const sessionKey = buildChatSessionKey({
+      accountId,
+      chatId,
+      anchor,
+      mode: "scheduled",
+      profile: grant.profile,
+      agent: grant.agent,
+      policyRevision: grant.policyRevision,
+      occurrenceId: occurrenceToken,
+    });
+    const traceId = syntheticEvent.traceId;
+    const outputCtrl = new TurnOutputController({
+      traceId,
+      grant,
+      deliveryFuseMs: this.opts.deliveryFuseMs,
+      verifyBeforeDeliver: () =>
+        this.opts.policy.getPolicyRevision() !== grant.policyRevision
+          ? "policy_revision_changed_before_delivery"
+          : null,
+    });
+
+    const tools = buildChatSessionTools({
+      grant,
+      onSendMessage: async (args) =>
+        outputCtrl.sendDirect(this.opts.gateway, {
+          chatId,
+          anchor,
+          text: args.text,
+          idempotencyKey: `${traceId}:send:${outputCtrl.getStats().attemptedCount + 1}`,
+          markAgentSent: true,
+        }),
+      onSubmitDraft: async (args) => {
+        const draft = this.chatStore.createDraft({
+          traceId,
+          chatId,
+          anchor,
+          policyRevision: grant.policyRevision,
+          text: args.text,
+          reason: args.reason,
+          ttlMs: this.opts.draftTtlMs,
+        });
+        outputCtrl.recordDraftSubmitted(draft.draftId);
+        return { ok: true, draftId: draft.draftId };
+      },
+      onWhisperOwner: async (args) => {
+        await this.opts.ownerNotify?.notify({
+          kind: "whisper",
+          title: args.title ?? `定时任务汇报 (${job.jobId})`,
+          body: args.text,
+          traceId,
+        });
+        outputCtrl.recordWhisperSent();
+        return { ok: true };
+      },
+      onRecordState: async (args) => {
+        if (this.opts.onRecordState) {
+          const r = await this.opts.onRecordState({ traceId, chatId, anchor, ...args });
+          if (!r.ok) return r;
+        }
+        outputCtrl.recordStateWritten();
+        return { ok: true };
+      },
+    });
+
+    const principal: PersonalPrincipal = { ...evalRes.principal, trigger: "schedule" };
+
+    try {
+      await this.runtime.runTurn({
+        traceId,
+        session: {
+          sessionKey,
+          agent: grant.agent,
+          lane: "schedule",
+          model: grant.model,
+          agentMode: grant.agentMode,
+          revision: grant.policyRevision,
+          metadata: { accountId, chatId, anchor, executionMode: "scheduled", profile: grant.profile },
+        },
+        prompt: buildChatTurnEnvelope({
+          traceId,
+          sessionKey,
+          grant,
+          principal,
+          events: [syntheticEvent],
+        }),
+        tools: [...tools, ...(this.opts.extraToolsProvider?.(grant) ?? [])],
+        permissionEvaluator: createChatPermissionEvaluator(grant, Boolean(this.opts.ownerNotify)),
+      });
+      this.runtime.store.completeJob(job.jobId, job.fencingToken);
+    } finally {
+      clearInterval(heartbeat);
+      outputCtrl.close();
+    }
+  }
+}
+
+/** Convenient alias preserving domain naming for Personal Proxy apps. */
+export { ChatProxyOrchestrator as PersonalAgentOrchestrator };

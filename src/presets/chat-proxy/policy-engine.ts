@@ -1,15 +1,15 @@
-import { computePolicyRevision } from "../core/session-key.js";
+import { computeConfigRevision } from "../../kernel/types.js";
 import type {
   BrowserPolicy,
+  ChatLane,
   ExecutionMode,
   InboundMessageEvent,
   MemoryScope,
   OutputPort,
   PersonalPrincipal,
-  SchedulerLane,
   TriggerKind,
   TurnGrant,
-} from "../core/types.js";
+} from "./types.js";
 
 export type RuleTrigger =
   | `command:${string}`
@@ -33,9 +33,7 @@ export interface ModeDefaultSpec {
 
 export interface RoutingRule {
   name: string;
-  /** `owner`, `*`, `@group_name`, or exact actorId. */
   who: string[];
-  /** `*`, `self`, `p2p`, `group`, `topic_group`, `#scope_name`, or exact chatId. */
   where: string[];
   trigger: RuleTrigger;
   requireMention?: boolean;
@@ -108,11 +106,6 @@ export class PolicyValidationError extends Error {
   }
 }
 
-/**
- * Validates hard security invariants before a policy config is accepted.
- * - `profile === "owner"` or `browser === "full"` or `memoryScopes` containing `"personal"`
- *   can ONLY be granted when `who` is strictly `["owner"]`.
- */
 export function validatePolicyConfig(config: PolicyConfig): void {
   if (!Array.isArray(config.ownerIds) || config.ownerIds.length === 0) {
     throw new PolicyValidationError("policy.ownerIds must contain at least one owner actor ID");
@@ -152,7 +145,7 @@ export class PolicyEngine {
   constructor(config: PolicyConfig) {
     validatePolicyConfig(config);
     this.config = structuredClone(config);
-    this.revision = computePolicyRevision(this.config);
+    this.revision = computeConfigRevision(this.config);
   }
 
   getPolicyRevision(): string {
@@ -166,7 +159,7 @@ export class PolicyEngine {
   updateConfig(nextConfig: PolicyConfig): string {
     validatePolicyConfig(nextConfig);
     this.config = structuredClone(nextConfig);
-    this.revision = computePolicyRevision(this.config);
+    this.revision = computeConfigRevision(this.config);
     return this.revision;
   }
 
@@ -174,11 +167,6 @@ export class PolicyEngine {
     return this.config.ownerIds.includes(actorId);
   }
 
-  /**
-   * Returns true if the message starts with any configured command prefix (e.g. `/o` or `/g`)
-   * for a matching rule. Used by OwnerYield to distinguish "owner speaking normally" from
-   * "owner explicitly invoking a command".
-   */
   extractMatchingCommand(text: string): { command: string; rest: string } | null {
     const trimmed = text.trim();
     if (!trimmed.startsWith("/")) return null;
@@ -222,7 +210,6 @@ export class PolicyEngine {
       trigger: triggerKind,
     };
 
-    // Ordered first-match evaluation
     for (let i = 0; i < this.config.rules.length; i++) {
       const rule = this.config.rules[i]!;
       if (!this.matchesWho(rule.who, principal)) continue;
@@ -245,14 +232,13 @@ export class PolicyEngine {
         ...(this.config.modeDefaults[mode] ?? {}),
       };
 
-      const lane: SchedulerLane =
+      const lane: ChatLane =
         mode === "interactive" ? "interactive" : mode === "observation" ? "observe" : "schedule";
 
       const stealth = mode === "observation" ? true : (rule.stealth ?? defaults.stealth);
       const requireReply = mode === "observation" ? false : (rule.requireReply ?? defaults.requireReply ?? false);
       const ports = [...(rule.ports ?? defaults.ports)];
       const rawMemoryScopes = [...(rule.memoryScopes ?? defaults.memoryScopes ?? ["shared"])];
-      // Hard runtime guard: personal memory is NEVER exposed outside owner self-chat or explicit owner command
       const memoryScopes: MemoryScope[] = rawMemoryScopes.filter((s) => {
         if (s !== "personal") return true;
         return principal.isOwner && (principal.isSelfChat || Boolean(trig.command));
@@ -288,7 +274,6 @@ export class PolicyEngine {
       };
     }
 
-    // Default-Deny fallback: ignore all unmatched chats/messages
     return {
       principal,
       matchedRuleIndex: -1,
@@ -296,7 +281,6 @@ export class PolicyEngine {
     };
   }
 
-  /** Dry-run helper for agent-console Rule Simulator. */
   simulate(event: InboundMessageEvent, ctx: PolicyEvalContext): PolicyEvaluationResult {
     return this.evaluate(event, ctx);
   }
@@ -307,8 +291,7 @@ export class PolicyEngine {
       if (entry === "owner" && principal.isOwner) return true;
       if (entry === principal.actorId) return true;
       if (entry.startsWith("@")) {
-        const groupName = entry.slice(1);
-        const members = this.config.principals?.[groupName] ?? [];
+        const members = this.config.principals?.[entry.slice(1)] ?? [];
         if (members.includes(principal.actorId)) return true;
       }
     }
@@ -325,8 +308,7 @@ export class PolicyEngine {
       if (entry === chatId) return true;
       if (entry === chatType) return true;
       if (entry.startsWith("#")) {
-        const scopeName = entry.slice(1);
-        const chats = this.config.scopes?.[scopeName] ?? [];
+        const chats = this.config.scopes?.[entry.slice(1)] ?? [];
         if (chats.includes(chatId)) return true;
       }
     }
@@ -348,28 +330,12 @@ export class PolicyEngine {
       if (rule.requireMention && !event.flags.atMe && !isDmOrSelf) return { matched: false };
       return { matched: true, command: cmdInfo.command, strippedText: cmdInfo.rest };
     }
-
-    if (trigger === "mention") {
-      return { matched: event.flags.atMe || isDmOrSelf };
-    }
-
+    if (trigger === "mention") return { matched: event.flags.atMe || isDmOrSelf };
     if (trigger === "mention_only") {
-      // AIAM-style: @me OR already active Topic Presence in this thread
       return { matched: event.flags.atMe || ctx.topicPresence || isDmOrSelf };
     }
-
-    if (trigger === "unmentioned") {
-      return { matched: !event.flags.atMe && !cmdInfo };
-    }
-
-    if (trigger === "mention_free") {
-      return { matched: true };
-    }
-
-    if (trigger === "any") {
-      return { matched: true };
-    }
-
+    if (trigger === "unmentioned") return { matched: !event.flags.atMe && !cmdInfo };
+    if (trigger === "mention_free" || trigger === "any") return { matched: true };
     return { matched: false };
   }
 

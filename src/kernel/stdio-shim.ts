@@ -7,12 +7,8 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 
 /**
- * Thin stdio MCP shim that bridges any stdio-only ACP worker (e.g. `agy acp`, `codex-acp`)
+ * Universal stdio MCP shim bridging any stdio-only ACP worker (e.g. `agy acp`, `codex-acp`)
  * to the host process's loopback `SessionMcpHub`.
- *
- * Environment variables injected by AcpClientManager during `session/new`:
- * - ACP_MCP_HUB_URL: http://127.0.0.1:<port>/mcp/s/<sessionUuid>
- * - ACP_MCP_SESSION_TOKEN: per-session random Bearer token
  */
 async function main(): Promise<void> {
   const hubUrl = process.env.ACP_MCP_HUB_URL;
@@ -24,7 +20,7 @@ async function main(): Promise<void> {
   }
 
   const server = new Server(
-    { name: "personal-agent-session-hub", version: "0.1.0" },
+    { name: "acp-session-mcp-hub", version: "0.2.0" },
     { capabilities: { tools: {} } }
   );
 

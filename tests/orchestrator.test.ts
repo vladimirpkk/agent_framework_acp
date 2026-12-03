@@ -1,17 +1,24 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { AcpBackend, AcpSessionHandle, AcpTurnInput, AcpTurnResult } from "../src/acp/types.js";
-import type {
-  ChannelGatewayPort,
-  OutboundMessage,
-  OwnerNotification,
-  OwnerNotifyPort,
-} from "../src/channel/types.js";
-import type { GatewayEvent, InboundMessageEvent, TurnSummary } from "../src/core/types.js";
-import { SessionMcpHub } from "../src/mcp/session-mcp-hub.js";
-import { PolicyEngine, type PolicyConfig } from "../src/policy/engine.js";
-import { PersonalAgentOrchestrator } from "../src/runtime/orchestrator.js";
-import { RuntimeStore } from "../src/store/runtime-store.js";
+import {
+  KernelStore,
+  SessionRuntime,
+  type AcpBackend,
+  type AcpTurnInput,
+  type AcpTurnResult,
+} from "../src/kernel/index.js";
+import {
+  ChatProxyOrchestrator,
+  PolicyEngine,
+  type ChannelGatewayPort,
+  type GatewayEvent,
+  type InboundMessageEvent,
+  type OutboundMessage,
+  type OwnerNotification,
+  type OwnerNotifyPort,
+  type PolicyConfig,
+  type TurnSummary,
+} from "../src/presets/chat-proxy/index.js";
 
 function makePolicy(): PolicyConfig {
   return {
@@ -102,7 +109,7 @@ function makePolicy(): PolicyConfig {
 function makeHarness(
   onTurn: (
     input: AcpTurnInput,
-    hub: SessionMcpHub,
+    runtime: SessionRuntime,
     signal?: AbortSignal
   ) => Promise<AcpTurnResult>,
   options?: { chatExists?: (chatId: string) => boolean }
@@ -152,22 +159,22 @@ function makeHarness(
     },
   };
 
-  const mcpHub = new SessionMcpHub();
-  const store = new RuntimeStore(":memory:");
+  const kernelStore = new KernelStore(":memory:");
   const policy = new PolicyEngine(makePolicy());
 
   let sessionSeq = 0;
+  let runtime!: SessionRuntime;
   const acp: AcpBackend = {
     async ensureSession(args) {
       ensuredSessions.push({
-        workerId: args.workerId,
+        workerId: args.session.agent,
         existingAcpSessionId: args.existingAcpSessionId,
-        sessionKey: args.sessionKey,
+        sessionKey: args.session.sessionKey,
       });
       const acpSessionId = args.existingAcpSessionId ?? `acp_sess_${++sessionSeq}`;
       return {
-        workerId: args.workerId,
-        sessionKey: args.sessionKey,
+        workerId: args.session.agent,
+        sessionKey: args.session.sessionKey,
         sessionUuid: args.sessionUuid,
         acpSessionId,
         resumed: Boolean(args.existingAcpSessionId),
@@ -175,18 +182,22 @@ function makeHarness(
       };
     },
     async runTurn(input, signal) {
-      return onTurn(input, mcpHub, signal);
+      return onTurn(input, runtime, signal);
     },
     async shutdown() {},
   };
 
-  const orch = new PersonalAgentOrchestrator({
-    gateway,
+  runtime = new SessionRuntime({
     acp,
+    store: kernelStore,
+    lanes: { interactive: 4, observe: 2, schedule: 2 },
+  });
+
+  const orch = new ChatProxyOrchestrator({
+    runtime,
+    gateway,
     policy,
-    store,
     ownerNotify,
-    mcpHub,
     coalescerConfig: {
       interactiveWindowMs: 10,
       observationDebounceMs: 10,
@@ -196,9 +207,9 @@ function makeHarness(
 
   return {
     orch,
-    store,
+    runtime,
+    kernelStore,
     policy,
-    mcpHub,
     sentMessages,
     reactions,
     ownerCards,
@@ -216,12 +227,14 @@ function makeHarness(
   };
 }
 
-function makeMsg(overrides: Partial<InboundMessageEvent["message"]> & {
-  senderId?: string;
-  isSelfAccount?: boolean;
-  atMe?: boolean;
-  seq?: number;
-}): InboundMessageEvent {
+function makeMsg(
+  overrides: Partial<InboundMessageEvent["message"]> & {
+    senderId?: string;
+    isSelfAccount?: boolean;
+    atMe?: boolean;
+    seq?: number;
+  }
+): InboundMessageEvent {
   return {
     type: "message.received",
     seq: overrides.seq ?? 1,
@@ -257,17 +270,17 @@ function makeMsg(overrides: Partial<InboundMessageEvent["message"]> & {
   };
 }
 
-describe("PersonalAgentOrchestrator end-to-end", () => {
+describe("ChatProxyOrchestrator (Layer 2 preset on SessionRuntime)", () => {
   it("routes /g in an ignore group to agy, runs completion guard if needed, and activates TopicPresence", async () => {
     let turnCalls = 0;
-    const h = makeHarness(async (input, hub) => {
+    const h = makeHarness(async (input, runtime) => {
       turnCalls += 1;
-      // First call intentionally forgets to call send_message -> completionGuard retries once
       if (turnCalls === 1 && !input.extraInstruction) {
         return { stopReason: "end_turn", assistantText: "thought only", cancelled: false };
       }
-      const res = await hub.invokeTool(input.handle.sessionUuid, "send_message", {
-        text: `Reply from ${input.handle.workerId}: ${input.envelope.items[0]?.text}`,
+      const env = typeof input.prompt === "string" ? null : input.prompt;
+      const res = await runtime.mcpHub.invokeTool(input.handle.sessionUuid, "send_message", {
+        text: `Reply from ${input.handle.workerId}: ${env?.items[0]?.text}`,
       });
       assert.equal(res.isError, undefined);
       return { stopReason: "end_turn", assistantText: "done", cancelled: false };
@@ -285,32 +298,28 @@ describe("PersonalAgentOrchestrator end-to-end", () => {
       );
       await h.waitForSettledCount(1);
 
-      assert.equal(turnCalls, 2); // initial + completionGuard
+      assert.equal(turnCalls, 2);
       assert.equal(h.settled[0]?.agent, "agy");
       assert.equal(h.settled[0]?.disposition, "answered");
       assert.equal(h.sentMessages.length, 1);
       assert.equal(h.sentMessages[0]?.text, "Reply from agy: explain ACP");
-      // Reaction added and cleaned up
       assert.deepEqual(h.reactions, ["+om_cmd_1:THINKING", "-om_cmd_1:THINKING"]);
-      // Topic presence activated & delivery ledger written
-      assert.equal(h.store.hasTopicPresence("acc_1", "oc_ignore_group", "main"), true);
-      assert.equal(h.store.listRecentDeliveries("oc_ignore_group", "main").length, 1);
+      assert.equal(h.orch.chatStore.hasTopicPresence("acc_1", "oc_ignore_group", "main"), true);
+      assert.equal(h.orch.chatStore.listRecentDeliveries("oc_ignore_group", "main").length, 1);
     } finally {
       await h.orch.stop();
-      h.store.close();
+      h.kernelStore.close();
     }
   });
 
   it("handles stealth observation -> draft approval -> CAS double-click protection", async () => {
-    const h = makeHarness(async (input, hub) => {
-      // Trying direct_reply in observation must fail
-      const blocked = await hub.invokeTool(input.handle.sessionUuid, "send_message", {
+    const h = makeHarness(async (input, runtime) => {
+      const blocked = await runtime.mcpHub.invokeTool(input.handle.sessionUuid, "send_message", {
         text: "illegal direct send",
       });
       assert.equal(blocked.isError, true);
 
-      // Submit draft succeeds
-      const res = await hub.invokeTool(input.handle.sessionUuid, "submit_draft", {
+      const res = await runtime.mcpHub.invokeTool(input.handle.sessionUuid, "submit_draft", {
         text: "I can help check the release log!",
         reason: "Peer asked about release failure",
       });
@@ -331,13 +340,12 @@ describe("PersonalAgentOrchestrator end-to-end", () => {
       await h.waitForSettledCount(1);
 
       assert.equal(h.settled[0]?.disposition, "drafted");
-      assert.equal(h.reactions.length, 0); // stealth=true -> ZERO reactions
-      assert.equal(h.sentMessages.length, 0); // NOT sent to group yet
+      assert.equal(h.reactions.length, 0);
+      assert.equal(h.sentMessages.length, 0);
       assert.equal(h.ownerCards.length, 1);
       const draftId = h.ownerCards[0]!.draftId!;
       assert.ok(h.ownerCards[0]?.jumpUrl?.includes("om_obs_1"));
 
-      // Simulate owner double-clicking Approve simultaneously
       const approveEv: GatewayEvent = {
         type: "control.action",
         seq: 2,
@@ -349,25 +357,24 @@ describe("PersonalAgentOrchestrator end-to-end", () => {
       };
       await Promise.all([h.emit(approveEv), h.emit(approveEv)]);
 
-      // Exactly ONE message sent to source group
       assert.equal(h.sentMessages.length, 1);
       assert.equal(h.sentMessages[0]?.text, "I can help check the release log!");
-      assert.equal(h.store.getDraft(draftId)?.status, "sent");
+      assert.equal(h.orch.chatStore.getDraft(draftId)?.status, "sent");
       assert.ok(h.cardUpdates.some((u) => u.statusText.includes("已发送")));
     } finally {
       await h.orch.stop();
-      h.store.close();
+      h.kernelStore.close();
     }
   });
 
-  it("triggers OwnerYield: aborts in-flight observation turn and supersedes pending drafts", async () => {
+  it("triggers OwnerYield: aborts in-flight observation turn via SessionRuntime and supersedes pending drafts", async () => {
     let observedAborted = false;
     let notifyObserveStarted!: () => void;
     const observeStarted = new Promise<void>((r) => {
       notifyObserveStarted = r;
     });
 
-    const h = makeHarness(async (_input, _hub, signal) => {
+    const h = makeHarness(async (_input, _runtime, signal) => {
       notifyObserveStarted();
       await new Promise<void>((resolve) => {
         if (signal?.aborted) {
@@ -389,8 +396,7 @@ describe("PersonalAgentOrchestrator end-to-end", () => {
 
     await h.orch.start();
     try {
-      // Pre-create a pending draft in oc_watch
-      const existingDraft = h.store.createDraft({
+      const existingDraft = h.orch.chatStore.createDraft({
         traceId: "tr_old",
         chatId: "oc_watch",
         anchor: "main",
@@ -399,7 +405,6 @@ describe("PersonalAgentOrchestrator end-to-end", () => {
         ownerCardMsgId: "om_card_old",
       });
 
-      // Start an observation turn in oc_watch
       await h.emit(
         makeMsg({
           msgId: "om_obs_2",
@@ -410,7 +415,6 @@ describe("PersonalAgentOrchestrator end-to-end", () => {
       );
       await observeStarted;
 
-      // Owner manually replies in oc_watch (no /o or /g command) -> OwnerYield!
       await h.emit(
         makeMsg({
           seq: 2,
@@ -425,24 +429,23 @@ describe("PersonalAgentOrchestrator end-to-end", () => {
       await h.waitForSettledCount(1);
       assert.equal(observedAborted, true);
       assert.equal(h.settled[0]?.disposition, "cancelled");
-      assert.equal(h.store.getDraft(existingDraft.draftId)?.status, "superseded_by_owner");
+      assert.equal(h.orch.chatStore.getDraft(existingDraft.draftId)?.status, "superseded_by_owner");
       assert.ok(h.cardUpdates.some((u) => u.cardMsgId === "om_card_old" && u.statusText.includes("作废")));
     } finally {
       await h.orch.stop();
-      h.store.close();
+      h.kernelStore.close();
     }
   });
 
   it("supports past-session attach (session/load resume) and scheduled job live re-auth", async () => {
     let chatExists = true;
     const h = makeHarness(
-      async (input, hub) => {
-        if (input.grant.allowedOutputPorts.includes("direct_reply")) {
-          await hub.invokeTool(input.handle.sessionUuid, "send_message", {
-            text: `Resumed ${input.handle.acpSessionId}`,
-          });
-        } else {
-          await hub.invokeTool(input.handle.sessionUuid, "whisper_owner", {
+      async (input, runtime) => {
+        const res = await runtime.mcpHub.invokeTool(input.handle.sessionUuid, "send_message", {
+          text: `Resumed ${input.handle.acpSessionId}`,
+        });
+        if (res.isError) {
+          await runtime.mcpHub.invokeTool(input.handle.sessionUuid, "whisper_owner", {
             text: `Scheduled report from ${input.handle.sessionKey}`,
           });
         }
@@ -453,7 +456,6 @@ describe("PersonalAgentOrchestrator end-to-end", () => {
 
     await h.orch.start();
     try {
-      // 1. Attach an existing past ACP session to oc_rd
       h.orch.attachPastSession({
         accountId: "acc_1",
         chatId: "oc_rd",
@@ -478,39 +480,35 @@ describe("PersonalAgentOrchestrator end-to-end", () => {
       assert.equal(h.ensuredSessions[0]?.existingAcpSessionId, "acp_historic_777");
       assert.equal(h.sentMessages[0]?.text, "Resumed acp_historic_777");
 
-      // 2. Scheduled job in authorized chat executes in isolated occurrence sessionKey
-      const okJob = h.store.createJob({
+      const okJob = h.kernelStore.createJob({
         kind: "once",
-        sourceChatId: "oc_watch",
-        sourceAnchor: "main",
+        targetKey: "oc_watch:main",
         agent: "codex",
-        payload: { accountId: "acc_1", prompt: "summarize status" },
+        payload: { accountId: "acc_1", chatId: "oc_watch", anchor: "main", prompt: "summarize status" },
         runAtMs: Date.now() - 100,
       });
       const ran = await h.orch.runDueSchedulesOnce();
       assert.equal(ran, 1);
-      assert.equal(h.store.getJob(okJob.jobId)?.status, "completed");
+      assert.equal(h.kernelStore.getJob(okJob.jobId)?.status, "completed");
       assert.ok(h.ensuredSessions[1]?.sessionKey.includes(`:occ:`));
 
-      // 3. Scheduled job for an unavailable chat is paused by system + alerts owner
       chatExists = false;
-      const missingJob = h.store.createJob({
+      const missingJob = h.kernelStore.createJob({
         kind: "once",
-        sourceChatId: "oc_deleted",
-        sourceAnchor: "main",
+        targetKey: "oc_deleted:main",
         agent: "codex",
-        payload: { accountId: "acc_1", prompt: "ping" },
+        payload: { accountId: "acc_1", chatId: "oc_deleted", anchor: "main", prompt: "ping" },
         runAtMs: Date.now() - 100,
       });
       await h.orch.runDueSchedulesOnce();
-      const paused = h.store.getJob(missingJob.jobId);
+      const paused = h.kernelStore.getJob(missingJob.jobId);
       assert.equal(paused?.status, "paused");
       assert.equal(paused?.pausedBy, "system");
       assert.equal(paused?.pauseReason, "chat_unavailable");
       assert.ok(h.ownerCards.some((c) => c.kind === "alert" && c.title.includes(missingJob.jobId)));
     } finally {
       await h.orch.stop();
-      h.store.close();
+      h.kernelStore.close();
     }
   });
 });

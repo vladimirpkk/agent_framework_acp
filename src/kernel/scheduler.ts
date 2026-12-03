@@ -1,11 +1,3 @@
-import type { SchedulerLane } from "../core/types.js";
-
-export interface LaneConcurrencyConfig {
-  interactive: number;
-  observe: number;
-  schedule: number;
-}
-
 export interface LaneMetrics {
   active: number;
   queued: number;
@@ -83,49 +75,52 @@ export class AbortError extends Error {
 }
 
 /**
- * Multi-lane session scheduler:
+ * Scenario-agnostic Multi-Lane Session Scheduler:
  * - Strict FIFO serialization per `sessionKey`
- * - Independent concurrency quotas for `interactive`, `observe`, and `schedule` lanes
- *   so long observation/scheduled jobs NEVER starve live interactive chats.
+ * - Arbitrary named concurrency lanes (`default`, `interactive`, `observe`, `webhook`, `cron`, ...)
+ *   so background workloads NEVER starve latency-sensitive lanes.
  */
 export class MultiLaneSessionScheduler {
-  private readonly lanes: Record<SchedulerLane, Semaphore>;
+  private readonly lanes = new Map<string, Semaphore>();
+  private readonly defaultLimit: number;
   private readonly sessionQueues = new Map<string, Promise<unknown>>();
 
-  constructor(config?: Partial<LaneConcurrencyConfig>) {
-    this.lanes = {
-      interactive: new Semaphore(config?.interactive ?? 4),
-      observe: new Semaphore(config?.observe ?? 2),
-      schedule: new Semaphore(config?.schedule ?? 2),
-    };
+  constructor(laneLimits?: Record<string, number>, defaultLimit = 4) {
+    this.defaultLimit = Math.max(1, defaultLimit);
+    this.lanes.set("default", new Semaphore(this.defaultLimit));
+    for (const [name, limit] of Object.entries(laneLimits ?? {})) {
+      this.lanes.set(name, new Semaphore(limit));
+    }
   }
 
-  getMetrics(): Record<SchedulerLane, LaneMetrics> {
-    return {
-      interactive: {
-        active: this.lanes.interactive.activeCount,
-        queued: this.lanes.interactive.queuedCount,
-        limit: this.lanes.interactive.limit,
-      },
-      observe: {
-        active: this.lanes.observe.activeCount,
-        queued: this.lanes.observe.queuedCount,
-        limit: this.lanes.observe.limit,
-      },
-      schedule: {
-        active: this.lanes.schedule.activeCount,
-        queued: this.lanes.schedule.queuedCount,
-        limit: this.lanes.schedule.limit,
-      },
-    };
+  getMetrics(): Record<string, LaneMetrics> {
+    const out: Record<string, LaneMetrics> = {};
+    for (const [name, sem] of this.lanes.entries()) {
+      out[name] = {
+        active: sem.activeCount,
+        queued: sem.queuedCount,
+        limit: sem.limit,
+      };
+    }
+    return out;
+  }
+
+  private getOrCreateLane(laneName: string): Semaphore {
+    let sem = this.lanes.get(laneName);
+    if (!sem) {
+      sem = new Semaphore(this.defaultLimit);
+      this.lanes.set(laneName, sem);
+    }
+    return sem;
   }
 
   async run<T>(
-    lane: SchedulerLane,
+    lane: string,
     sessionKey: string,
     task: (signal: AbortSignal) => Promise<T>,
     signal?: AbortSignal
   ): Promise<T> {
+    const sem = this.getOrCreateLane(lane || "default");
     const prev = this.sessionQueues.get(sessionKey) ?? Promise.resolve();
     const effectiveSignal = signal ?? new AbortController().signal;
 
@@ -135,7 +130,7 @@ export class MultiLaneSessionScheduler {
         if (effectiveSignal.aborted) {
           throw new AbortError("Task aborted before acquiring lane slot");
         }
-        const release = await this.lanes[lane].acquire(effectiveSignal);
+        const release = await sem.acquire(effectiveSignal);
         try {
           if (effectiveSignal.aborted) {
             throw new AbortError("Task aborted after acquiring lane slot");
