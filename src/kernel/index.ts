@@ -5,6 +5,8 @@ export * from "./session-store.js";
 export * from "./mcp-hub.js";
 export * from "./permission-broker.js";
 export * from "./human-escalation.js";
+export * from "./router.js";
+export * from "./delegation.js";
 export * from "./acp-client.js";
 export * from "./session-runtime.js";
 export * from "./admin-server.js";

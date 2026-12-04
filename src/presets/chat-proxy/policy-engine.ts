@@ -21,6 +21,10 @@ export type RuleTrigger =
 
 export interface ModeDefaultSpec {
   agent: string;
+  candidateAgents?: string[];
+  fallbackAgent?: string;
+  stickyRouting?: boolean;
+  delegateTargets?: string[];
   model?: string;
   agentMode?: string;
   systemPrompt?: string;
@@ -40,6 +44,10 @@ export interface RoutingRule {
   requireMention?: boolean;
   mode: ExecutionMode | "ignore" | "deny";
   agent?: string;
+  candidateAgents?: string[];
+  fallbackAgent?: string;
+  stickyRouting?: boolean;
+  delegateTargets?: string[];
   model?: string;
   agentMode?: string;
   systemPrompt?: string;
@@ -155,6 +163,11 @@ function validateSingleRule(r: RoutingRule, label: string, isPassive: boolean): 
   if (r.memoryScopes?.includes("personal") && !isOwnerOnlyWho) {
     throw new PolicyValidationError(
       `Security violation in rule "${r.name}": personal memoryScope can only be granted to who=["owner"]`
+    );
+  }
+  if (r.agent === "auto" && (!Array.isArray(r.candidateAgents) || r.candidateAgents.length === 0)) {
+    throw new PolicyValidationError(
+      `Invalid rule "${r.name}": agent="auto" requires a non-empty candidateAgents[] allowlist`
     );
   }
   if (isPassive) {
@@ -294,6 +307,18 @@ export class PolicyEngine {
           executionMode: mode,
           lane,
           agent: rule.agent ?? defaults.agent,
+          candidateAgents: rule.candidateAgents
+            ? [...rule.candidateAgents]
+            : defaults.candidateAgents
+              ? [...defaults.candidateAgents]
+              : undefined,
+          fallbackAgent: rule.fallbackAgent ?? defaults.fallbackAgent,
+          stickyRouting: rule.stickyRouting ?? defaults.stickyRouting,
+          delegateTargets: rule.delegateTargets
+            ? [...rule.delegateTargets]
+            : defaults.delegateTargets
+              ? [...defaults.delegateTargets]
+              : undefined,
           model: rule.model ?? defaults.model,
           agentMode: rule.agentMode ?? defaults.agentMode,
           systemPrompt: rule.systemPrompt ?? defaults.systemPrompt,

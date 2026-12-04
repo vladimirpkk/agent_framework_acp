@@ -118,6 +118,14 @@ export interface TurnGrant {
   executionMode: ExecutionMode;
   lane: ChatLane;
   agent: string;
+  /** Allowed candidate worker IDs when `agent === "auto"`. */
+  candidateAgents?: string[];
+  /** Default worker ID when `agent === "auto"` and router fails/times out. */
+  fallbackAgent?: string;
+  /** Keep last routed worker on follow-up turns in the same thread (default true). */
+  stickyRouting?: boolean;
+  /** Specialist worker targets allowed via `delegate_to_worker` MCP tool. */
+  delegateTargets?: string[];
   model?: string;
   agentMode?: string;
   systemPrompt?: string;

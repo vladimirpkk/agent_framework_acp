@@ -162,6 +162,8 @@ export type AcpMcpTransportPreference = "auto" | "stdio-shim" | "http";
 
 export interface AcpWorkerConfig {
   id: string;
+  /** Optional human/router-readable description of this worker's specialty (e.g. "Code dev & tests"). */
+  description?: string;
   command: string;
   args?: string[];
   cwd?: string;
@@ -337,6 +339,37 @@ export type NormalizedAgentEvent =
       escalationId: string;
       answered: boolean;
       timedOut?: boolean;
+      ts: number;
+    }
+  | {
+      kind: "route_selected";
+      traceId: string;
+      sessionKey: string;
+      agent: string;
+      candidates: string[];
+      strategy: "router" | "sticky" | "fallback";
+      reason?: string;
+      ts: number;
+    }
+  | {
+      kind: "delegation_started";
+      traceId: string;
+      sessionKey: string;
+      agent: string;
+      targetAgent: string;
+      childSessionKey: string;
+      taskPreview: string;
+      ts: number;
+    }
+  | {
+      kind: "delegation_completed";
+      traceId: string;
+      sessionKey: string;
+      agent: string;
+      targetAgent: string;
+      childSessionKey: string;
+      status: string;
+      durationMs: number;
       ts: number;
     }
   | {

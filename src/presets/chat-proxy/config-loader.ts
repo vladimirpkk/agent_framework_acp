@@ -36,6 +36,10 @@ const TriggerSchema = z
 
 const ModeDefaultSchema = z.object({
   agent: z.string().min(1),
+  candidateAgents: z.array(z.string().min(1)).optional(),
+  fallbackAgent: z.string().min(1).optional(),
+  stickyRouting: z.boolean().optional(),
+  delegateTargets: z.array(z.string().min(1)).optional(),
   model: z.string().optional(),
   agentMode: z.string().optional(),
   systemPrompt: z.string().optional(),
@@ -55,6 +59,10 @@ const RoutingRuleSchema = z.object({
   requireMention: z.boolean().optional(),
   mode: z.union([ExecutionModeSchema, z.literal("ignore"), z.literal("deny")]),
   agent: z.string().optional(),
+  candidateAgents: z.array(z.string().min(1)).optional(),
+  fallbackAgent: z.string().min(1).optional(),
+  stickyRouting: z.boolean().optional(),
+  delegateTargets: z.array(z.string().min(1)).optional(),
   model: z.string().optional(),
   agentMode: z.string().optional(),
   systemPrompt: z.string().optional(),
@@ -85,6 +93,7 @@ const PolicyConfigSchema = z.object({
 
 const WorkerConfigSchema = z.object({
   id: z.string().min(1),
+  description: z.string().optional(),
   command: z.string().min(1),
   args: z.array(z.string()).optional(),
   cwd: z.string().optional(),

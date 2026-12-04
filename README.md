@@ -1,4 +1,4 @@
-# `agent_framework_acp` (v0.3.0)
+# `agent_framework_acp` (v0.4.0)
 
 A **two-layer, universal Agent Client Protocol (ACP) Runtime Framework** built on `@agentclientprotocol/sdk`.
 
@@ -10,7 +10,8 @@ Any Event / Trigger Source (IM, Web UI, Webhook, CI/CD, Alerts, Batch Jobs, Cron
                            ▼
 ┌──────────────────────────────────────────────────────────────────────┐
 │  Layer 2: Domain Presets (e.g. `src/presets/chat-proxy/`)            │
-│  - Default-Deny PolicyEngine (`rules` + stealth `passiveRules`)      │
+│  - Default-Deny PolicyEngine (`rules` + stealth `passiveRules`,      │
+│    compatible with static agents AND `agent: auto` + `delegateTargets`)
 │  - Fast `interceptors[]` (`/kk`, `/stop`, `/clear`) & `observers[]`  │
 │  - YAML `ConfigLoader` + safe atomic `PolicyHotReloader`             │
 │  - DualTrackCoalescer, OwnerYield, DraftOutbox CAS, DeliveryFuse     │
@@ -24,6 +25,8 @@ Any Event / Trigger Source (IM, Web UI, Webhook, CI/CD, Alerts, Batch Jobs, Cron
 │  - `SessionRuntime` (runTurn, cancelTurn, attachPastSession)         │
 │  - `AcpClientManager` (Codex / Agy / Claude over native stdio ACP    │
 │    with native session-level `systemPrompt` & `session/load`)        │
+│  - `TurnRouter` (semantic/keyword routing with allowlist & stickiness)│
+│  - `delegate_to_worker` & `WorkflowRunner` (multi-worker pipelines)  │
 │  - `SessionMcpHub` + `stdio-shim` (loopback per-session MCP tools)   │
 │  - `PermissionBroker` (real-time ACP permission interception)        │
 │  - `HumanEscalationBroker` + `ask_human` (Human-in-the-Loop Q&A)     │

@@ -1,9 +1,18 @@
 import { randomUUID } from "node:crypto";
 import {
+  createDelegateToWorkerTool,
+  type DelegateTargetSpec,
+} from "../../kernel/delegation.js";
+import {
   createAskHumanTool,
   type HumanEscalationBroker,
 } from "../../kernel/human-escalation.js";
 import type { PermissionBroker } from "../../kernel/permission-broker.js";
+import {
+  resolveTurnRoute,
+  type TurnRouter,
+  type WorkerRouteProfile,
+} from "../../kernel/router.js";
 import type { SessionRuntime, SessionRuntimeSnapshot } from "../../kernel/session-runtime.js";
 import type { KernelJobRecord, SessionRecord } from "../../kernel/session-store.js";
 import type { AcpPastSessionSummary, SessionTool } from "../../kernel/types.js";
@@ -56,6 +65,14 @@ export interface ChatProxyOrchestratorOptions {
   ownerNotify?: OwnerNotifyPort;
   permissionBroker?: PermissionBroker;
   escalationBroker?: HumanEscalationBroker;
+  /** Optional semantic/keyword TurnRouter invoked ONLY for rules with `agent: "auto"`. */
+  router?: TurnRouter;
+  /** Optional worker profile descriptions used by `TurnRouter` and `delegate_to_worker`. */
+  workerProfiles?: WorkerRouteProfile[];
+  /** Router call timeout in ms before failing open to fallbackAgent. Default 2500ms. */
+  routerTimeoutMs?: number;
+  /** Optional specialist target definitions for rules granting `delegateTargets[]`. */
+  delegateTargetSpecs?: Record<string, DelegateTargetSpec>;
   /** Pre-policy fast interceptors (e.g. `/kk` urgent buzz). */
   interceptors?: ChatEventInterceptor[];
   /** Non-blocking side-channel observers (e.g. realtime Wiki link ingest). */
@@ -107,6 +124,7 @@ export class ChatProxyOrchestrator {
   private readonly instanceId = `chat_${randomUUID().slice(0, 8)}`;
   private readonly dedupeKeysByEvent = new WeakMap<InboundMessageEvent, Map<string, string>>();
   private readonly yieldedKeys = new Set<string>();
+  private readonly lastRoutedAgentByScope = new Map<string, string>();
   private scheduleTimer?: ReturnType<typeof setInterval>;
   private started = false;
 
@@ -348,6 +366,10 @@ export class ChatProxyOrchestrator {
           }
         }
         this.chatStore.setTopicPresence(event.accountId, event.message.chatId, event.message.anchor, false);
+        const routePrefix = `${event.accountId}:${event.message.chatId}:${event.message.anchor}:`;
+        for (const key of [...this.lastRoutedAgentByScope.keys()]) {
+          if (key.startsWith(routePrefix)) this.lastRoutedAgentByScope.delete(key);
+        }
         return;
       }
     }
@@ -548,8 +570,55 @@ export class ChatProxyOrchestrator {
   private async executeCoalescedBatch(batch: CoalescedBatch): Promise<TurnSummary> {
     const lastEvent = batch.events[batch.events.length - 1]!;
     const traceId = lastEvent.traceId || `tr_${randomUUID().slice(0, 12)}`;
-    const grant = batch.grant;
-    const scopeTag = grant.isPassive ? `passive:${grant.ruleName}` : "primary";
+    const baseGrant = batch.grant;
+    const scopeTag = baseGrant.isPassive ? `passive:${baseGrant.ruleName}` : "primary";
+
+    // Dynamic routing ONLY when rule explicitly sets `agent: "auto"` + `candidateAgents[]`
+    let resolvedAgent = baseGrant.agent;
+    let resolvedModel = baseGrant.model;
+    let resolvedAgentMode = baseGrant.agentMode;
+    let resolvedSystemPrompt = baseGrant.systemPrompt;
+
+    if (baseGrant.agent === "auto" && baseGrant.candidateAgents?.length) {
+      const routeScopeKey = `${batch.principal.accountId}:${batch.chatId}:${batch.anchor}:${baseGrant.executionMode}:${baseGrant.profile}:${scopeTag}`;
+      const profileMap = new Map((this.opts.workerProfiles ?? []).map((p) => [p.id, p]));
+      const candidates: WorkerRouteProfile[] = baseGrant.candidateAgents.map(
+        (id) => profileMap.get(id) ?? { id, description: id }
+      );
+      const inputPreview = batch.events.map((e) => e.message.content).join("\n");
+      const routed = await resolveTurnRoute({
+        traceId,
+        scopeKey: routeScopeKey,
+        inputPreview,
+        candidates,
+        router: this.opts.router,
+        previousAgent: this.lastRoutedAgentByScope.get(routeScopeKey),
+        fallbackAgent: baseGrant.fallbackAgent,
+        sticky: baseGrant.stickyRouting ?? true,
+        timeoutMs: this.opts.routerTimeoutMs,
+        metadata: {
+          chatId: batch.chatId,
+          anchor: batch.anchor,
+          ruleName: baseGrant.ruleName,
+          profile: baseGrant.profile,
+        },
+        observability: this.runtime.observability,
+      });
+      resolvedAgent = routed.agent;
+      this.lastRoutedAgentByScope.set(routeScopeKey, routed.agent);
+      resolvedModel = resolvedModel ?? routed.profile?.model;
+      resolvedAgentMode = resolvedAgentMode ?? routed.profile?.agentMode;
+      resolvedSystemPrompt = resolvedSystemPrompt ?? routed.profile?.systemPrompt;
+    }
+
+    const grant: TurnGrant = {
+      ...baseGrant,
+      agent: resolvedAgent,
+      model: resolvedModel,
+      agentMode: resolvedAgentMode,
+      systemPrompt: resolvedSystemPrompt,
+    };
+
     const sessionKey = buildChatSessionKey({
       accountId: batch.principal.accountId,
       chatId: batch.chatId,
@@ -729,6 +798,35 @@ export class ChatProxyOrchestrator {
       this.opts.escalationBroker && grant.allowedOutputPorts.includes("whisper_owner")
         ? [createAskHumanTool(this.opts.escalationBroker)]
         : [];
+    const parentPermEvaluator = createChatPermissionEvaluator(
+      grant,
+      Boolean(this.opts.ownerNotify)
+    );
+
+    const delegationTools: SessionTool[] = [];
+    if (grant.delegateTargets?.length) {
+      const profileMap = new Map((this.opts.workerProfiles ?? []).map((p) => [p.id, p]));
+      const targetSpecs: DelegateTargetSpec[] = grant.delegateTargets.map((name) => {
+        const explicit = this.opts.delegateTargetSpecs?.[name];
+        if (explicit) return explicit;
+        const prof = profileMap.get(name);
+        return {
+          name,
+          agent: name,
+          description: prof?.description ?? `Specialist worker ${name}`,
+          model: prof?.model,
+          agentMode: prof?.agentMode,
+          systemPrompt: prof?.systemPrompt,
+        };
+      });
+      delegationTools.push(
+        createDelegateToWorkerTool({
+          runtime: this.runtime,
+          targets: targetSpecs,
+          parentPermissionEvaluator: parentPermEvaluator,
+        })
+      );
+    }
 
     // Delegate core execution to Layer 1 universal `SessionRuntime`!
     const execResult = await this.runtime.runTurn({
@@ -753,8 +851,8 @@ export class ChatProxyOrchestrator {
           memoryScopes: grant.memoryScopes,
         },
       },
-      tools: [...chatTools, ...escalationTools, ...extraTools],
-      permissionEvaluator: createChatPermissionEvaluator(grant, Boolean(this.opts.ownerNotify)),
+      tools: [...chatTools, ...escalationTools, ...delegationTools, ...extraTools],
+      permissionEvaluator: parentPermEvaluator,
       hooks: {
         beforeExecute: async () => {
           if (this.opts.policy.getPolicyRevision() !== grant.policyRevision) {
