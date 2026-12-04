@@ -282,6 +282,105 @@ export class AdminHttpServer {
         return;
       }
 
+      // 8b. Persisted Layer 1 Audit APIs (analytics, turns, transcripts, actions, tools, export)
+      if (method === "GET" && pathname === "/api/audit/analytics") {
+        const windowHours = clampInt(url.searchParams.get("windowHours"), 24, 1, 24 * 90);
+        sendJson(res, 200, this.opts.runtime.audit.getAnalytics(windowHours * 3600_000));
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/audit/turns") {
+        const sinceMs = parseOptionalInt(url.searchParams.get("sinceMs"));
+        const untilMs = parseOptionalInt(url.searchParams.get("untilMs"));
+        const turns = this.opts.runtime.audit.listTurns({
+          sessionKey: url.searchParams.get("sessionKey") ?? undefined,
+          workerId: url.searchParams.get("workerId") ?? undefined,
+          status: url.searchParams.get("status") ?? undefined,
+          query: url.searchParams.get("q") ?? undefined,
+          sinceMs,
+          untilMs,
+          limit: clampInt(url.searchParams.get("limit"), 50, 1, 500),
+          offset: clampInt(url.searchParams.get("offset"), 0, 0, 100_000),
+        });
+        sendJson(res, 200, { turns });
+        return;
+      }
+
+      const auditTurnMatch = pathname.match(/^\/api\/audit\/turns\/([^/]+)$/);
+      if (method === "GET" && auditTurnMatch) {
+        const traceId = decodeURIComponent(auditTurnMatch[1]!);
+        const detail = this.opts.runtime.audit.getTurnDetail(traceId);
+        sendJson(res, detail.turn ? 200 : 404, detail);
+        return;
+      }
+
+      const transcriptMatch = pathname.match(/^\/api\/audit\/sessions\/([^/]+)\/transcript$/);
+      if (method === "GET" && transcriptMatch) {
+        const sessionKey = decodeURIComponent(transcriptMatch[1]!);
+        const limit = clampInt(url.searchParams.get("limit"), 100, 1, 200);
+        const turns = this.opts.runtime.audit.getSessionTranscript(sessionKey, limit);
+        sendJson(res, 200, { sessionKey, turns });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/audit/actions") {
+        const sinceMs = parseOptionalInt(url.searchParams.get("sinceMs"));
+        const untilMs = parseOptionalInt(url.searchParams.get("untilMs"));
+        const actions = this.opts.runtime.audit.listActions({
+          category: url.searchParams.get("category") ?? undefined,
+          action: url.searchParams.get("action") ?? undefined,
+          outcome: url.searchParams.get("outcome") ?? undefined,
+          traceId: url.searchParams.get("traceId") ?? undefined,
+          sessionKey: url.searchParams.get("sessionKey") ?? undefined,
+          query: url.searchParams.get("q") ?? undefined,
+          sinceMs,
+          untilMs,
+          limit: clampInt(url.searchParams.get("limit"), 100, 1, 500),
+          offset: clampInt(url.searchParams.get("offset"), 0, 0, 100_000),
+        });
+        sendJson(res, 200, { actions });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/audit/tools/stats") {
+        const windowHours = clampInt(url.searchParams.get("windowHours"), 24 * 7, 1, 24 * 90);
+        const sinceMs = Date.now() - windowHours * 3600_000;
+        sendJson(res, 200, { stats: this.opts.runtime.audit.getToolStats(sinceMs) });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/audit/export") {
+        const table = url.searchParams.get("table") === "actions" ? "actions" : "turns";
+        const format = url.searchParams.get("format") === "csv" ? "csv" : "jsonl";
+        const sinceMs = parseOptionalInt(url.searchParams.get("sinceMs"));
+        const query = url.searchParams.get("q") ?? undefined;
+        const limit = clampInt(url.searchParams.get("limit"), 500, 1, 500);
+        const content =
+          table === "actions"
+            ? this.opts.runtime.audit.exportActions(format, {
+                category: url.searchParams.get("category") ?? undefined,
+                outcome: url.searchParams.get("outcome") ?? undefined,
+                query,
+                sinceMs,
+                limit,
+              })
+            : this.opts.runtime.audit.exportTurns(format, {
+                workerId: url.searchParams.get("workerId") ?? undefined,
+                status: url.searchParams.get("status") ?? undefined,
+                query,
+                sinceMs,
+                limit,
+              });
+        const mime = format === "csv" ? "text/csv; charset=utf-8" : "application/x-ndjson; charset=utf-8";
+        res.writeHead(200, {
+          "content-type": mime,
+          "content-disposition": `attachment; filename="audit-${table}.${format}"`,
+          "content-length": Buffer.byteLength(content),
+        });
+        res.end(content);
+        return;
+      }
+
       // 9. Pluggable domain preset routes
       for (const route of this.extraRoutes) {
         const handled = await route(ctx);
@@ -351,6 +450,12 @@ function clampInt(raw: string | null, fallback: number, min: number, max: number
   const n = raw ? Number.parseInt(raw, 10) : Number.NaN;
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, n));
+}
+
+function parseOptionalInt(raw: string | null): number | undefined {
+  if (!raw) return undefined;
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) ? n : undefined;
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {

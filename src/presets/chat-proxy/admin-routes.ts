@@ -91,6 +91,60 @@ export function createChatProxyAdminRoutes(
       return true;
     }
 
+    if (method === "GET" && pathname === "/api/chat/audit/inbound") {
+      const sinceRaw = url.searchParams.get("sinceMs");
+      const untilRaw = url.searchParams.get("untilMs");
+      const sinceMs = sinceRaw ? Number.parseInt(sinceRaw, 10) : undefined;
+      const untilMs = untilRaw ? Number.parseInt(untilRaw, 10) : undefined;
+      const limitRaw = url.searchParams.get("limit");
+      const offsetRaw = url.searchParams.get("offset");
+      const records = orchestrator.chatStore.listInboundAudit({
+        chatId: url.searchParams.get("chatId") ?? undefined,
+        senderId: url.searchParams.get("senderId") ?? undefined,
+        verdict: url.searchParams.get("verdict") ?? undefined,
+        query: url.searchParams.get("q") ?? undefined,
+        sinceMs: sinceMs && Number.isFinite(sinceMs) ? sinceMs : undefined,
+        untilMs: untilMs && Number.isFinite(untilMs) ? untilMs : undefined,
+        limit: limitRaw ? Math.max(1, Math.min(500, Number.parseInt(limitRaw, 10) || 100)) : 100,
+        offset: offsetRaw ? Math.max(0, Number.parseInt(offsetRaw, 10) || 0) : 0,
+      });
+      ctx.sendJson(200, { records });
+      return true;
+    }
+
+    if (method === "GET" && pathname === "/api/chat/audit/stats") {
+      const hoursRaw = url.searchParams.get("windowHours");
+      const windowHours = hoursRaw
+        ? Math.max(1, Math.min(24 * 90, Number.parseInt(hoursRaw, 10) || 24))
+        : 24;
+      const sinceMs = Date.now() - windowHours * 3600_000;
+      ctx.sendJson(200, orchestrator.chatStore.getInboundStats(sinceMs));
+      return true;
+    }
+
+    if (method === "GET" && pathname === "/api/chat/audit/export") {
+      const format = url.searchParams.get("format") === "csv" ? "csv" : "jsonl";
+      const sinceRaw = url.searchParams.get("sinceMs");
+      const sinceMs = sinceRaw ? Number.parseInt(sinceRaw, 10) : undefined;
+      const content = orchestrator.chatStore.exportInboundAudit(format, {
+        chatId: url.searchParams.get("chatId") ?? undefined,
+        senderId: url.searchParams.get("senderId") ?? undefined,
+        verdict: url.searchParams.get("verdict") ?? undefined,
+        query: url.searchParams.get("q") ?? undefined,
+        sinceMs: sinceMs && Number.isFinite(sinceMs) ? sinceMs : undefined,
+        limit: 500,
+      });
+      const mime =
+        format === "csv" ? "text/csv; charset=utf-8" : "application/x-ndjson; charset=utf-8";
+      ctx.res.writeHead(200, {
+        "content-type": mime,
+        "content-disposition": `attachment; filename="audit-inbound.${format}"`,
+        "content-length": Buffer.byteLength(content),
+      });
+      ctx.res.end(content);
+      return true;
+    }
+
     return false;
   };
 

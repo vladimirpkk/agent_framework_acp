@@ -1,6 +1,42 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { formatCsvRow, redactSecrets } from "../../kernel/audit-store.js";
 import type { KernelStore } from "../../kernel/session-store.js";
+
+export type InboundAuditVerdict =
+  | "allow"
+  | "ignore"
+  | "deny"
+  | "echo"
+  | "owner_yield"
+  | "control_cmd"
+  | "intercepted";
+
+export interface InboundAuditRow {
+  id: number;
+  tsMs: number;
+  accountId: string;
+  chatId: string;
+  chatName: string;
+  chatType: string;
+  anchor: string;
+  msgId: string;
+  source: string;
+  senderId: string;
+  senderName: string;
+  isOwner: boolean;
+  isExternal: boolean;
+  atMe: boolean;
+  contentPreview: string;
+  verdict: InboundAuditVerdict;
+  ruleName?: string;
+  passiveRules: string[];
+  profile?: string;
+  agent?: string;
+  policyRevision?: string;
+  traceId?: string;
+  sessionKey?: string;
+}
 
 export interface DeliveryLedgerRow {
   id: string;
@@ -95,6 +131,36 @@ export class ChatProxyStore {
       );
       CREATE INDEX IF NOT EXISTS idx_draft_chat_status
         ON draft_outbox(chat_id, anchor, status);
+
+      CREATE TABLE IF NOT EXISTS chat_inbound_audit (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts_ms INTEGER NOT NULL,
+        account_id TEXT NOT NULL,
+        chat_id TEXT NOT NULL,
+        chat_name TEXT NOT NULL DEFAULT '',
+        chat_type TEXT NOT NULL DEFAULT '',
+        anchor TEXT NOT NULL DEFAULT 'main',
+        msg_id TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'live',
+        sender_id TEXT NOT NULL DEFAULT '',
+        sender_name TEXT NOT NULL DEFAULT '',
+        is_owner INTEGER NOT NULL DEFAULT 0,
+        is_external INTEGER NOT NULL DEFAULT 0,
+        at_me INTEGER NOT NULL DEFAULT 0,
+        content_preview TEXT NOT NULL DEFAULT '',
+        verdict TEXT NOT NULL,
+        rule_name TEXT,
+        passive_rules_json TEXT NOT NULL DEFAULT '[]',
+        profile TEXT,
+        agent TEXT,
+        policy_revision TEXT,
+        trace_id TEXT,
+        session_key TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_inbound_audit_ts ON chat_inbound_audit(ts_ms DESC);
+      CREATE INDEX IF NOT EXISTS idx_inbound_audit_chat ON chat_inbound_audit(chat_id, ts_ms DESC);
+      CREATE INDEX IF NOT EXISTS idx_inbound_audit_verdict ON chat_inbound_audit(verdict, ts_ms DESC);
+      CREATE INDEX IF NOT EXISTS idx_inbound_audit_msg ON chat_inbound_audit(chat_id, msg_id);
     `);
   }
 
@@ -302,6 +368,249 @@ export class ChatProxyStore {
           .all(limit) as Record<string, unknown>[]);
     return rows.map(mapDraftRow);
   }
+
+  // -------------------- 4. chat_inbound_audit --------------------
+
+  recordInboundAudit(input: Omit<InboundAuditRow, "id">): number {
+    const safePreview = redactSecrets(input.contentPreview ?? "").slice(0, 500);
+    const res = this.db
+      .prepare(
+        `
+        INSERT INTO chat_inbound_audit (
+          ts_ms, account_id, chat_id, chat_name, chat_type, anchor, msg_id, source,
+          sender_id, sender_name, is_owner, is_external, at_me, content_preview,
+          verdict, rule_name, passive_rules_json, profile, agent, policy_revision, trace_id, session_key
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `
+      )
+      .run(
+        input.tsMs,
+        input.accountId,
+        input.chatId,
+        input.chatName || input.chatId,
+        input.chatType,
+        input.anchor || "main",
+        input.msgId,
+        input.source || "live",
+        input.senderId,
+        input.senderName || input.senderId,
+        input.isOwner ? 1 : 0,
+        input.isExternal ? 1 : 0,
+        input.atMe ? 1 : 0,
+        safePreview,
+        input.verdict,
+        input.ruleName ?? null,
+        JSON.stringify(input.passiveRules ?? []),
+        input.profile ?? null,
+        input.agent ?? null,
+        input.policyRevision ?? null,
+        input.traceId ?? null,
+        input.sessionKey ?? null
+      );
+    return Number(res.lastInsertRowid);
+  }
+
+  linkInboundAuditTrace(chatId: string, msgId: string, traceId: string, sessionKey: string): void {
+    this.db
+      .prepare(
+        `
+        UPDATE chat_inbound_audit
+        SET trace_id = ?, session_key = ?
+        WHERE chat_id = ? AND msg_id = ?
+        `
+      )
+      .run(traceId, sessionKey, chatId, msgId);
+  }
+
+  listInboundAudit(filter: {
+    chatId?: string;
+    senderId?: string;
+    verdict?: string;
+    query?: string;
+    sinceMs?: number;
+    untilMs?: number;
+    limit?: number;
+    offset?: number;
+  } = {}): InboundAuditRow[] {
+    const clauses: string[] = [];
+    const params: (string | number)[] = [];
+
+    if (filter.chatId) {
+      clauses.push("chat_id = ?");
+      params.push(filter.chatId);
+    }
+    if (filter.senderId) {
+      clauses.push("sender_id = ?");
+      params.push(filter.senderId);
+    }
+    if (filter.verdict) {
+      clauses.push("verdict = ?");
+      params.push(filter.verdict);
+    }
+    if (filter.sinceMs !== undefined) {
+      clauses.push("ts_ms >= ?");
+      params.push(filter.sinceMs);
+    }
+    if (filter.untilMs !== undefined) {
+      clauses.push("ts_ms <= ?");
+      params.push(filter.untilMs);
+    }
+    if (filter.query && filter.query.trim()) {
+      const like = `%${filter.query.trim()}%`;
+      clauses.push(
+        "(content_preview LIKE ? OR chat_name LIKE ? OR chat_id LIKE ? OR sender_name LIKE ? OR sender_id LIKE ? OR rule_name LIKE ?)"
+      );
+      params.push(like, like, like, like, like, like);
+    }
+
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const limit = Math.max(1, Math.min(500, filter.limit ?? 100));
+    const offset = Math.max(0, filter.offset ?? 0);
+
+    const rows = this.db
+      .prepare(
+        `
+        SELECT * FROM chat_inbound_audit
+        ${whereSql}
+        ORDER BY ts_ms DESC, id DESC
+        LIMIT ? OFFSET ?
+        `
+      )
+      .all(...params, limit, offset) as Record<string, unknown>[];
+
+    return rows.map(mapInboundAuditRow);
+  }
+
+  getInboundStats(sinceMs = 0): {
+    total: number;
+    byVerdict: Record<string, number>;
+    topChats: Array<{ chatId: string; chatName: string; count: number }>;
+  } {
+    const verdictRows = this.db
+      .prepare(
+        `SELECT verdict, COUNT(*) AS cnt FROM chat_inbound_audit WHERE ts_ms >= ? GROUP BY verdict`
+      )
+      .all(sinceMs) as Record<string, unknown>[];
+    const byVerdict: Record<string, number> = {};
+    let total = 0;
+    for (const r of verdictRows) {
+      const cnt = Number(r.cnt ?? 0);
+      byVerdict[String(r.verdict)] = cnt;
+      total += cnt;
+    }
+
+    const chatRows = this.db
+      .prepare(
+        `
+        SELECT chat_id, MAX(chat_name) AS chat_name, COUNT(*) AS cnt
+        FROM chat_inbound_audit
+        WHERE ts_ms >= ?
+        GROUP BY chat_id
+        ORDER BY cnt DESC
+        LIMIT 10
+        `
+      )
+      .all(sinceMs) as Record<string, unknown>[];
+
+    return {
+      total,
+      byVerdict,
+      topChats: chatRows.map((r) => ({
+        chatId: String(r.chat_id ?? ""),
+        chatName: String(r.chat_name ?? r.chat_id ?? ""),
+        count: Number(r.cnt ?? 0),
+      })),
+    };
+  }
+
+  exportInboundAudit(
+    format: "jsonl" | "csv",
+    filter: Parameters<ChatProxyStore["listInboundAudit"]>[0] = {}
+  ): string {
+    const rows = this.listInboundAudit({ ...filter, limit: filter.limit ?? 500 });
+    if (format === "jsonl") {
+      return rows.map((r) => JSON.stringify(r)).join("\n") + (rows.length ? "\n" : "");
+    }
+    const header = [
+      "id",
+      "timestamp",
+      "chatId",
+      "chatName",
+      "chatType",
+      "senderId",
+      "senderName",
+      "isOwner",
+      "atMe",
+      "verdict",
+      "ruleName",
+      "profile",
+      "agent",
+      "policyRevision",
+      "traceId",
+      "contentPreview",
+    ];
+    const lines = [formatCsvRow(header)];
+    for (const r of rows) {
+      lines.push(
+        formatCsvRow([
+          r.id,
+          new Date(r.tsMs).toISOString(),
+          r.chatId,
+          r.chatName,
+          r.chatType,
+          r.senderId,
+          r.senderName,
+          r.isOwner,
+          r.atMe,
+          r.verdict,
+          r.ruleName ?? "",
+          r.profile ?? "",
+          r.agent ?? "",
+          r.policyRevision ?? "",
+          r.traceId ?? "",
+          r.contentPreview,
+        ])
+      );
+    }
+    return lines.join("\n") + "\n";
+  }
+}
+
+function mapInboundAuditRow(r: Record<string, unknown>): InboundAuditRow {
+  let passiveRules: string[] = [];
+  if (typeof r.passive_rules_json === "string") {
+    try {
+      const parsed = JSON.parse(r.passive_rules_json);
+      if (Array.isArray(parsed)) passiveRules = parsed.map(String);
+    } catch {
+      passiveRules = [];
+    }
+  }
+  return {
+    id: Number(r.id ?? 0),
+    tsMs: Number(r.ts_ms ?? 0),
+    accountId: String(r.account_id ?? ""),
+    chatId: String(r.chat_id ?? ""),
+    chatName: String(r.chat_name ?? ""),
+    chatType: String(r.chat_type ?? ""),
+    anchor: String(r.anchor ?? "main"),
+    msgId: String(r.msg_id ?? ""),
+    source: String(r.source ?? "live"),
+    senderId: String(r.sender_id ?? ""),
+    senderName: String(r.sender_name ?? ""),
+    isOwner: Number(r.is_owner ?? 0) === 1,
+    isExternal: Number(r.is_external ?? 0) === 1,
+    atMe: Number(r.at_me ?? 0) === 1,
+    contentPreview: String(r.content_preview ?? ""),
+    verdict: String(r.verdict ?? "ignore") as InboundAuditVerdict,
+    ruleName: r.rule_name ? String(r.rule_name) : undefined,
+    passiveRules,
+    profile: r.profile ? String(r.profile) : undefined,
+    agent: r.agent ? String(r.agent) : undefined,
+    policyRevision: r.policy_revision ? String(r.policy_revision) : undefined,
+    traceId: r.trace_id ? String(r.trace_id) : undefined,
+    sessionKey: r.session_key ? String(r.session_key) : undefined,
+  };
 }
 
 function mapDraftRow(r: Record<string, unknown>): DraftOutboxRow {

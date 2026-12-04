@@ -39,10 +39,28 @@ export function mcpError(message: string): McpToolResult {
  * - Fail-closed when no active turn is bound to the session
  * - Speaks both shim REST (`/tools`, `/call`) and standard MCP JSON-RPC 2.0 over HTTP
  */
+export interface McpToolInvocationEvent {
+  traceId: string;
+  sessionKey: string;
+  sessionUuid: string;
+  agent: string;
+  toolName: string;
+  arguments: Record<string, unknown>;
+  result: McpToolResult;
+  isError: boolean;
+  durationMs: number;
+  tsMs: number;
+}
+
 export class SessionMcpHub {
   private server: http.Server | null = null;
   private port = 0;
   private readonly sessions = new Map<string, RegisteredSession>();
+  private invocationObserver?: (ev: McpToolInvocationEvent) => void;
+
+  setInvocationObserver(fn: ((ev: McpToolInvocationEvent) => void) | undefined): void {
+    this.invocationObserver = fn;
+  }
 
   async start(preferredPort = 0): Promise<number> {
     if (this.server) return this.port;
@@ -160,11 +178,32 @@ export class SessionMcpHub {
     if (!tool) {
       return mcpError(`tool_not_granted:${name}`);
     }
+    const startedAt = Date.now();
+    let result: McpToolResult;
     try {
-      return await tool.handler(args, ctx);
+      result = await tool.handler(args, ctx);
     } catch (err) {
-      return mcpError(err instanceof Error ? err.message : String(err));
+      result = mcpError(err instanceof Error ? err.message : String(err));
     }
+    if (this.invocationObserver) {
+      try {
+        this.invocationObserver({
+          traceId: ctx.traceId,
+          sessionKey: ctx.sessionKey,
+          sessionUuid,
+          agent: ctx.agent,
+          toolName: name,
+          arguments: args,
+          result,
+          isError: Boolean(result.isError),
+          durationMs: Date.now() - startedAt,
+          tsMs: Date.now(),
+        });
+      } catch {
+        // Never break tool execution on audit observer failure
+      }
+    }
+    return result;
   }
 
   private getToolDefinitions(entry: RegisteredSession): McpToolDefinition[] {

@@ -265,7 +265,26 @@ export class ChatProxyOrchestrator {
   }
 
   updatePolicy(nextConfig: PolicyConfig): string {
-    return this.opts.policy.updateConfig(nextConfig);
+    const prevRev = this.opts.policy.getPolicyRevision();
+    const prevRules = this.opts.policy.getConfig().rules.length;
+    const nextRev = this.opts.policy.updateConfig(nextConfig);
+    this.runtime.audit.recordAction({
+      category: "policy",
+      action: "policy.update",
+      actorId: "operator",
+      actorName: "Operator",
+      target: `policy:${nextRev}`,
+      outcome: "ok",
+      summary: `Policy updated ${prevRev} -> ${nextRev} (${prevRules} -> ${nextConfig.rules.length} rules)`,
+      details: {
+        prevRevision: prevRev,
+        nextRevision: nextRev,
+        prevRuleCount: prevRules,
+        nextRuleCount: nextConfig.rules.length,
+        passiveRuleCount: nextConfig.passiveRules?.length ?? 0,
+      },
+    });
+    return nextRev;
   }
 
   simulatePolicy(event: InboundMessageEvent, ctx: PolicyEvalContext) {
@@ -326,7 +345,29 @@ export class ChatProxyOrchestrator {
   // -------------------- Internal Flow --------------------
 
   private async handleInboundMessage(event: InboundMessageEvent): Promise<void> {
-    if (event.flags.isGatewayEcho) return;
+    const baseAudit = {
+      tsMs: event.eventTimeMs || Date.now(),
+      accountId: event.accountId,
+      chatId: event.message.chatId,
+      chatName: event.conversation.name || event.message.chatId,
+      chatType: event.message.chatType,
+      anchor: event.message.anchor || "main",
+      msgId: event.message.msgId,
+      source: event.source,
+      senderId: event.sender.id,
+      senderName: event.sender.name || event.sender.id,
+      isOwner: this.opts.policy.isOwner(event.sender.id),
+      isExternal: Boolean(event.sender.isExternal || event.conversation.isExternal),
+      atMe: Boolean(event.flags.atMe),
+      contentPreview: event.message.content ?? "",
+      policyRevision: this.opts.policy.getPolicyRevision(),
+      passiveRules: [] as string[],
+    };
+
+    if (event.flags.isGatewayEcho) {
+      this.chatStore.recordInboundAudit({ ...baseAudit, verdict: "echo", ruleName: "gateway_echo" });
+      return;
+    }
 
     // 1. Fire non-blocking side-channel observers (e.g. Wiki link capture)
     for (const observer of this.opts.observers ?? []) {
@@ -336,13 +377,25 @@ export class ChatProxyOrchestrator {
     // 2. Run pre-policy fast interceptors (e.g. `/kk` urgent buzz)
     for (const interceptor of this.opts.interceptors ?? []) {
       const consumed = await interceptor(event);
-      if (consumed) return;
+      if (consumed) {
+        this.chatStore.recordInboundAudit({
+          ...baseAudit,
+          verdict: "intercepted",
+          ruleName: "interceptor",
+        });
+        return;
+      }
     }
 
     // 3. Built-in owner control commands (`/stop`, `/clear`)
     if (this.opts.enableBuiltInControlCommands !== false && this.opts.policy.isOwner(event.sender.id)) {
       const trimmed = event.message.content.trim();
       if (trimmed === "/stop") {
+        this.chatStore.recordInboundAudit({
+          ...baseAudit,
+          verdict: "control_cmd",
+          ruleName: "builtin:/stop",
+        });
         this.runtime.cancelWhere((state) => {
           const m = state.session.metadata;
           return (
@@ -355,6 +408,11 @@ export class ChatProxyOrchestrator {
         return;
       }
       if (trimmed === "/clear") {
+        this.chatStore.recordInboundAudit({
+          ...baseAudit,
+          verdict: "control_cmd",
+          ruleName: "builtin:/clear",
+        });
         const sessions = this.runtime.listSessions(500);
         for (const s of sessions) {
           if (
@@ -378,6 +436,11 @@ export class ChatProxyOrchestrator {
     if (event.sender.isSelfAccount && !event.conversation.isSelfChat) {
       const cmd = this.opts.policy.extractMatchingCommand(event.message.content);
       if (!cmd) {
+        this.chatStore.recordInboundAudit({
+          ...baseAudit,
+          verdict: "owner_yield",
+          ruleName: "owner_yield",
+        });
         await this.handleOwnerYield(event.accountId, event.message.chatId, event.message.anchor);
         return;
       }
@@ -389,6 +452,16 @@ export class ChatProxyOrchestrator {
       event.message.anchor
     );
     const { principal, grant, passiveGrants } = this.opts.policy.evaluate(event, { topicPresence });
+
+    this.chatStore.recordInboundAudit({
+      ...baseAudit,
+      verdict: grant.verdict,
+      ruleName: grant.ruleName,
+      passiveRules: passiveGrants.map((g) => g.ruleName),
+      profile: grant.profile,
+      agent: grant.agent,
+      policyRevision: grant.policyRevision,
+    });
 
     // 5. Enqueue primary grant if allowed
     if (grant.verdict === "allow") {
@@ -482,8 +555,20 @@ export class ChatProxyOrchestrator {
       const draftId = typeof payload.draftId === "string" ? payload.draftId : "";
       if (!draftId) return;
       const draft = this.chatStore.getDraft(draftId);
-      if (this.chatStore.rejectDraft(draftId) && draft?.ownerCardMsgId) {
-        await this.opts.ownerNotify?.updateCard?.(draft.ownerCardMsgId, "🗑️ 草稿已丢弃");
+      if (this.chatStore.rejectDraft(draftId)) {
+        this.runtime.audit.recordAction({
+          traceId: draft?.traceId,
+          category: "draft",
+          action: "draft.reject",
+          actorId: "owner",
+          target: draft?.chatId ?? draftId,
+          outcome: "denied",
+          summary: `Draft ${draftId} rejected`,
+          details: { draftId, textPreview: draft?.text?.slice(0, 200) },
+        });
+        if (draft?.ownerCardMsgId) {
+          await this.opts.ownerNotify?.updateCard?.(draft.ownerCardMsgId, "🗑️ 草稿已丢弃");
+        }
       }
       return;
     }
@@ -534,6 +619,16 @@ export class ChatProxyOrchestrator {
             sentMsgId,
             summary: claimed.text.slice(0, 300),
             createdAtMs: Date.now(),
+          });
+          this.runtime.audit.recordAction({
+            traceId: claimed.traceId,
+            category: "draft",
+            action: event.action,
+            actorId: "owner",
+            target: claimed.chatId,
+            outcome: "ok",
+            summary: `Draft ${claimed.draftId} sent (${sentMsgId}): ${claimed.text.slice(0, 140)}`,
+            details: { draftId: claimed.draftId, sentMsgId, edited: event.action === "draft.edit_and_send" },
           });
           if (claimed.ownerCardMsgId) {
             await this.opts.ownerNotify?.updateCard?.(
@@ -632,6 +727,10 @@ export class ChatProxyOrchestrator {
     const yieldScope = `${batch.principal.accountId}:${batch.chatId}:${batch.anchor}`;
     this.yieldedKeys.delete(yieldScope);
 
+    for (const ev of batch.events) {
+      this.chatStore.linkInboundAuditTrace(ev.message.chatId, ev.message.msgId, traceId, sessionKey);
+    }
+
     const dedupeKeys = batch.events
       .map((ev) => this.dedupeKeysByEvent.get(ev)?.get(scopeTag))
       .filter((k): k is string => Boolean(k));
@@ -690,6 +789,24 @@ export class ChatProxyOrchestrator {
             summary: args.text.slice(0, 300),
             createdAtMs: Date.now(),
           });
+          this.runtime.audit.recordAction({
+            traceId,
+            sessionKey,
+            category: "outbound",
+            action: "send_message",
+            actorId: grant.agent,
+            actorName: batch.principal.actorName ?? batch.principal.actorId,
+            target: batch.events[0]?.conversation.name ?? batch.chatId,
+            outcome: "ok",
+            summary: args.text.slice(0, 200),
+            details: {
+              chatId: batch.chatId,
+              msgId: sentId,
+              format: msg.format,
+              replyMode: msg.replyMode,
+              mentions: msg.mentions ?? [],
+            },
+          });
           if (grant.executionMode === "interactive") {
             this.chatStore.setTopicPresence(
               batch.principal.accountId,
@@ -698,6 +815,18 @@ export class ChatProxyOrchestrator {
               true
             );
           }
+        } else if (!res.ok) {
+          this.runtime.audit.recordAction({
+            traceId,
+            sessionKey,
+            category: "outbound",
+            action: "send_message",
+            actorId: grant.agent,
+            target: batch.chatId,
+            outcome: "error",
+            summary: `send_message failed: ${res.error ?? "unknown"}`,
+            details: { chatId: batch.chatId, error: res.error, textPreview: args.text.slice(0, 120) },
+          });
         }
         return res;
       },
@@ -744,6 +873,17 @@ export class ChatProxyOrchestrator {
           }
         }
         outputCtrl.recordDraftSubmitted(draft.draftId);
+        this.runtime.audit.recordAction({
+          traceId,
+          sessionKey,
+          category: "draft",
+          action: "draft.submit",
+          actorId: grant.agent,
+          target: batch.events[0]?.conversation.name ?? batch.chatId,
+          outcome: "pending",
+          summary: args.text.slice(0, 180),
+          details: { draftId: draft.draftId, reason: args.reason, chatId: batch.chatId, jumpUrl },
+        });
         return { ok: true, draftId: draft.draftId };
       },
       onWhisperOwner: async (args) => {
@@ -765,6 +905,17 @@ export class ChatProxyOrchestrator {
           jumpUrl,
         });
         outputCtrl.recordWhisperSent();
+        this.runtime.audit.recordAction({
+          traceId,
+          sessionKey,
+          category: "whisper",
+          action: "whisper_owner",
+          actorId: grant.agent,
+          target: "owner",
+          outcome: "ok",
+          summary: `${args.title ? `[${args.title}] ` : ""}${args.text.slice(0, 180)}`,
+          details: { chatId: batch.chatId, urgency: args.urgency, jumpUrl },
+        });
         return { ok: true };
       },
       onRecordState: async (args) => {
@@ -794,12 +945,45 @@ export class ChatProxyOrchestrator {
             })
         : undefined,
       onListChatMembers: this.opts.gateway.listChatMembers
-        ? async (args) =>
-            this.opts.gateway.listChatMembers!(batch.chatId, args.query, args.limit)
+        ? async (args) => {
+            const members = await this.opts.gateway.listChatMembers!(
+              batch.chatId,
+              args.query,
+              args.limit
+            );
+            this.runtime.audit.recordAction({
+              traceId,
+              sessionKey,
+              category: "directory",
+              action: "list_chat_members",
+              actorId: batch.principal.actorId,
+              actorName: batch.principal.actorName,
+              target: batch.chatId,
+              outcome: "ok",
+              summary: `list_chat_members(${args.query ?? "*"}) -> ${members.length} members`,
+              details: { chatId: batch.chatId, query: args.query, count: members.length },
+            });
+            return members;
+          }
         : undefined,
       onSearchDirectory:
         batch.principal.isOwner && this.opts.gateway.searchDirectory
-          ? async (args) => this.opts.gateway.searchDirectory!(args.query, args.limit)
+          ? async (args) => {
+              const results = await this.opts.gateway.searchDirectory!(args.query, args.limit);
+              this.runtime.audit.recordAction({
+                traceId,
+                sessionKey,
+                category: "directory",
+                action: "search_directory",
+                actorId: batch.principal.actorId,
+                actorName: batch.principal.actorName,
+                target: args.query,
+                outcome: "ok",
+                summary: `search_directory("${args.query}") -> ${results.length} hits`,
+                details: { query: args.query, count: results.length },
+              });
+              return results;
+            }
           : undefined,
       onForwardMessages:
         batch.principal.isOwner &&
@@ -826,6 +1010,27 @@ export class ChatProxyOrchestrator {
                 targetUserId: args.targetUserId,
                 merge: args.merge,
                 idempotencyKey: `${traceId}:forward:${forwardAttemptCount}`,
+              });
+              this.runtime.audit.recordAction({
+                traceId,
+                sessionKey,
+                category: "forward",
+                action: args.merge ? "forward_message.merge" : "forward_message.single",
+                actorId: batch.principal.actorId,
+                actorName: batch.principal.actorName,
+                target: res.targetChatId ?? args.targetChatId ?? args.targetUserId ?? "",
+                outcome: res.delivered ? "ok" : "error",
+                summary: res.delivered
+                  ? `Forwarded ${args.messageIds.length} msg(s) -> ${res.targetChatId ?? args.targetUserId}`
+                  : `Forward failed: ${res.errorCode ?? "unknown"}`,
+                details: {
+                  messageIds: args.messageIds,
+                  targetChatId: res.targetChatId ?? args.targetChatId,
+                  targetUserId: args.targetUserId,
+                  merge: Boolean(args.merge),
+                  msgIds: res.msgIds ?? [],
+                  errorCode: res.errorCode,
+                },
               });
               if (!res.delivered) {
                 return { ok: false, error: res.errorCode ?? "gateway_forward_failed" };
@@ -1155,6 +1360,17 @@ export class ChatProxyOrchestrator {
           ttlMs: this.opts.draftTtlMs,
         });
         outputCtrl.recordDraftSubmitted(draft.draftId);
+        this.runtime.audit.recordAction({
+          traceId,
+          sessionKey,
+          category: "draft",
+          action: "draft.submit",
+          actorId: grant.agent,
+          target: chatId,
+          outcome: "pending",
+          summary: args.text.slice(0, 180),
+          details: { draftId: draft.draftId, reason: args.reason, chatId, jobId: job.jobId },
+        });
         return { ok: true, draftId: draft.draftId };
       },
       onWhisperOwner: async (args) => {
@@ -1165,6 +1381,17 @@ export class ChatProxyOrchestrator {
           traceId,
         });
         outputCtrl.recordWhisperSent();
+        this.runtime.audit.recordAction({
+          traceId,
+          sessionKey,
+          category: "whisper",
+          action: "whisper_owner",
+          actorId: grant.agent,
+          target: "owner",
+          outcome: "ok",
+          summary: `${args.title ? `[${args.title}] ` : ""}${args.text.slice(0, 180)}`,
+          details: { chatId, urgency: args.urgency, jobId: job.jobId },
+        });
         return { ok: true };
       },
       onRecordState: async (args) => {

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { AuditStore } from "./audit-store.js";
 import { ObservabilityBus, type ActiveTurnView } from "./event-bus.js";
 import { SessionMcpHub } from "./mcp-hub.js";
 import { AbortError, MultiLaneSessionScheduler, type LaneMetrics } from "./scheduler.js";
@@ -11,6 +12,7 @@ import {
   type AcpSessionHandle,
   type AcpTurnResult,
   type AcpWorkerStatus,
+  type NormalizedAgentEvent,
   type PermissionEvaluator,
   type SessionSpec,
   type SessionTool,
@@ -96,6 +98,7 @@ interface RunningTurnState {
 export class SessionRuntime {
   readonly acp: AcpBackend;
   readonly store: KernelStore;
+  readonly audit: AuditStore;
   readonly mcpHub: SessionMcpHub;
   readonly observability: ObservabilityBus;
   readonly scheduler: MultiLaneSessionScheduler;
@@ -103,15 +106,134 @@ export class SessionRuntime {
   private readonly ownsStore: boolean;
   private startedMcpHub = false;
   private readonly runningTurns = new Map<string, RunningTurnState>();
+  private readonly routeInfoByTrace = new Map<string, { strategy?: string; reason?: string }>();
+  private readonly unsubscribeAudit: () => void;
   private started = false;
 
   constructor(private readonly opts: SessionRuntimeOptions) {
     this.acp = opts.acp;
     this.ownsStore = !opts.store;
     this.store = opts.store ?? new KernelStore(":memory:");
+    this.audit = new AuditStore(this.store.getDatabase());
     this.mcpHub = opts.mcpHub ?? new SessionMcpHub();
     this.observability = opts.observability ?? new ObservabilityBus();
     this.scheduler = new MultiLaneSessionScheduler(opts.lanes, opts.defaultLaneLimit);
+
+    this.mcpHub.setInvocationObserver((ev) => {
+      const resultText = ev.result.content.map((c) => c.text ?? "").join("\n");
+      this.audit.recordTurnEvent({
+        traceId: ev.traceId,
+        sessionKey: ev.sessionKey,
+        tsMs: ev.tsMs,
+        kind: "mcp_tool_call",
+        title: ev.toolName,
+        durationMs: ev.durationMs,
+        isError: ev.isError,
+        payload: {
+          agent: ev.agent,
+          arguments: ev.arguments,
+          resultText,
+        },
+      });
+    });
+
+    this.unsubscribeAudit = this.observability.subscribe((ev) => {
+      this.persistObservabilityEvent(ev);
+    });
+  }
+
+  private persistObservabilityEvent(ev: NormalizedAgentEvent): void {
+    try {
+      if (ev.kind === "route_selected") {
+        this.routeInfoByTrace.set(ev.traceId, { strategy: ev.strategy, reason: ev.reason });
+        this.audit.recordTurnEvent({
+          traceId: ev.traceId,
+          sessionKey: ev.sessionKey,
+          tsMs: ev.ts,
+          kind: "route_selected",
+          title: `${ev.agent} (${ev.strategy})`,
+          payload: { agent: ev.agent, strategy: ev.strategy, candidates: ev.candidates, reason: ev.reason },
+        });
+        return;
+      }
+      if (ev.kind === "delegation_started" || ev.kind === "delegation_completed") {
+        this.audit.recordTurnEvent({
+          traceId: ev.traceId,
+          sessionKey: ev.sessionKey,
+          tsMs: ev.ts,
+          kind: ev.kind,
+          title: `${ev.agent} -> ${ev.targetAgent}`,
+          durationMs: ev.kind === "delegation_completed" ? ev.durationMs : undefined,
+          isError: ev.kind === "delegation_completed" && ev.status !== "completed",
+          payload:
+            ev.kind === "delegation_started"
+              ? { targetAgent: ev.targetAgent, childSessionKey: ev.childSessionKey, taskPreview: ev.taskPreview }
+              : { targetAgent: ev.targetAgent, childSessionKey: ev.childSessionKey, status: ev.status },
+        });
+        return;
+      }
+      if (ev.kind === "permission_requested") {
+        this.audit.recordTurnEvent({
+          traceId: ev.traceId,
+          sessionKey: ev.sessionKey,
+          tsMs: ev.ts,
+          kind: "permission_requested",
+          title: ev.title,
+          isError: ev.decision === "auto_deny",
+          payload: { requestId: ev.requestId, decision: ev.decision, agent: ev.agent },
+        });
+        this.audit.recordAction({
+          tsMs: ev.ts,
+          traceId: ev.traceId,
+          sessionKey: ev.sessionKey,
+          category: "permission",
+          action: `permission.${ev.decision}`,
+          actorId: ev.agent,
+          target: ev.title,
+          outcome: ev.decision === "auto_deny" ? "denied" : ev.decision === "ask_approver" ? "pending" : "ok",
+          summary: `${ev.title} -> ${ev.decision}`,
+          details: { requestId: ev.requestId, decision: ev.decision },
+        });
+        return;
+      }
+      if (ev.kind === "escalation_requested" || ev.kind === "escalation_resolved") {
+        this.audit.recordTurnEvent({
+          traceId: ev.traceId,
+          sessionKey: ev.sessionKey,
+          tsMs: ev.ts,
+          kind: ev.kind,
+          title: ev.kind === "escalation_requested" ? ev.question : `escalation:${ev.escalationId}`,
+          isError: ev.kind === "escalation_resolved" && !ev.answered,
+          payload: ev as unknown as Record<string, unknown>,
+        });
+        if (ev.kind === "escalation_resolved") {
+          this.audit.recordAction({
+            tsMs: ev.ts,
+            traceId: ev.traceId,
+            sessionKey: ev.sessionKey,
+            category: "escalation",
+            action: ev.answered ? "escalation.answered" : "escalation.timeout",
+            target: ev.escalationId,
+            outcome: ev.answered ? "ok" : "error",
+            summary: ev.answered ? "Owner answered ask_human escalation" : "ask_human escalation timed out",
+            details: { escalationId: ev.escalationId, answered: ev.answered, timedOut: ev.timedOut },
+          });
+        }
+        return;
+      }
+      if (ev.kind === "tool_start") {
+        this.audit.recordTurnEvent({
+          traceId: ev.traceId,
+          sessionKey: ev.sessionKey,
+          tsMs: ev.ts,
+          kind: "tool_call",
+          title: ev.title,
+          payload: { toolCallId: ev.toolCallId, toolKind: ev.toolKind, agent: ev.agent },
+        });
+      }
+    } catch {
+      // Never throw from observability audit hook
+    }
   }
 
   async start(): Promise<void> {
@@ -136,6 +258,7 @@ export class SessionRuntime {
       this.startedMcpHub = false;
     }
     if (this.ownsStore) {
+      this.unsubscribeAudit();
       this.store.close();
     }
   }
@@ -199,9 +322,27 @@ export class SessionRuntime {
     let rebuilt = false;
     let stopReason: string | undefined;
     let assistantText = "";
+    let inputText = "";
     let status: TurnExecutionResult["status"] = "completed";
     let errorMessage: string | undefined;
     let abortReason: string | undefined;
+
+    this.audit.upsertTurn({
+      traceId,
+      sessionKey: session.sessionKey,
+      sessionUuid,
+      workerId: session.agent,
+      lane,
+      status: "running",
+      inputText: "",
+      assistantText: "",
+      startedAtMs,
+      endedAtMs: startedAtMs,
+      durationMs: 0,
+      toolCallCount: 0,
+      failedToolCount: 0,
+      metadata: session.metadata ?? {},
+    });
 
     try {
       await this.scheduler.run(
@@ -279,6 +420,24 @@ export class SessionRuntime {
           if (!prompt) {
             throw new Error("SessionRuntime.runTurn requires either `prompt` or `hooks.buildPrompt`");
           }
+
+          inputText = extractAuditInputText(prompt);
+          this.audit.upsertTurn({
+            traceId,
+            sessionKey: session.sessionKey,
+            sessionUuid,
+            workerId: session.agent,
+            lane,
+            status: "running",
+            inputText,
+            assistantText: "",
+            startedAtMs,
+            endedAtMs: Date.now(),
+            durationMs: Date.now() - startedAtMs,
+            toolCallCount: 0,
+            failedToolCount: 0,
+            metadata: session.metadata ?? {},
+          });
 
           const firstRes = await this.acp.runTurn(
             {
@@ -360,6 +519,39 @@ export class SessionRuntime {
       await req.hooks?.onFinally?.(hookCtx, result);
     } catch {
       // Never let cleanup hook crash result delivery
+    }
+
+    const endedAtMs = Date.now();
+    const routeInfo = this.routeInfoByTrace.get(traceId);
+    this.routeInfoByTrace.delete(traceId);
+    try {
+      this.audit.upsertTurn({
+        traceId,
+        sessionKey: session.sessionKey,
+        sessionUuid,
+        workerId: session.agent,
+        lane,
+        status: finalStatus,
+        inputText,
+        assistantText,
+        routeStrategy: routeInfo?.strategy,
+        routeReason: routeInfo?.reason,
+        error: errorMessage ?? abortReason,
+        startedAtMs,
+        endedAtMs,
+        durationMs: endedAtMs - startedAtMs,
+        toolCallCount: 0,
+        failedToolCount: 0,
+        metadata: {
+          ...(session.metadata ?? {}),
+          acpSessionId,
+          resumed,
+          rebuilt,
+          stopReason,
+        },
+      });
+    } catch {
+      // Never break turn completion if audit store write fails
     }
 
     this.observability.emit({
@@ -445,4 +637,18 @@ export class SessionRuntime {
       persistedSessions: this.store.listSessions(500).length,
     };
   }
+}
+
+function extractAuditInputText(prompt: string | TurnInputEnvelope): string {
+  if (typeof prompt === "string") return prompt;
+  const actionable = prompt.items.filter(
+    (it) => it.relation === "current_message" || it.relation === "observation_batch_item"
+  );
+  const src = actionable.length > 0 ? actionable : prompt.items.slice(-3);
+  return src
+    .map((it) => {
+      const who = it.actor?.displayName || it.actor?.id || "";
+      return who ? `${who}: ${it.text}` : it.text;
+    })
+    .join("\n");
 }
