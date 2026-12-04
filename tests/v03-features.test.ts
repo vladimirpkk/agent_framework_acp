@@ -470,6 +470,178 @@ describe("v0.3 Layer 2: passiveRules, interceptors, observers, /stop /clear, & A
       store.close();
     }
   });
+
+  it("allows authorized interactive non-owners to use /stop and /clear while blocking stealth/denied/unconfigured users", async () => {
+    const store = new KernelStore(":memory:");
+    let runtime!: SessionRuntime;
+    const acp: AcpBackend = {
+      async ensureSession(args) {
+        return {
+          workerId: args.session.agent,
+          sessionKey: args.session.sessionKey,
+          sessionUuid: args.sessionUuid,
+          acpSessionId: `acp_${args.session.sessionKey}`,
+          resumed: false,
+          rebuilt: false,
+        };
+      },
+      async runTurn(input) {
+        await runtime.mcpHub.invokeTool(input.handle.sessionUuid, "send_message", {
+          text: "ok",
+        });
+        return { stopReason: "end_turn", assistantText: "ok", cancelled: false };
+      },
+      async shutdown() {},
+    };
+    runtime = new SessionRuntime({ acp, store });
+
+    const policy = new PolicyEngine({
+      ownerIds: ["ou_owner"],
+      principals: {
+        rd: ["ou_rd_1", "ou_blocked"],
+      },
+      scopes: {
+        rd_groups: ["oc_rd_group"],
+        watch_groups: ["oc_watch_group"],
+      },
+      modeDefaults: {},
+      rules: [
+        {
+          name: "deny_blocked_user",
+          who: ["ou_blocked"],
+          where: ["*"],
+          trigger: "any",
+          mode: "deny",
+        },
+        {
+          name: "rd_interactive_group",
+          who: ["@rd"],
+          where: ["#rd_groups"],
+          trigger: "mention_only",
+          mode: "interactive",
+          agent: "codex",
+        },
+        {
+          name: "watch_stealth_group",
+          who: ["*"],
+          where: ["#watch_groups"],
+          trigger: "any",
+          mode: "observation",
+          agent: "codex",
+        },
+      ],
+    });
+
+    let emit!: (ev: GatewayEvent) => Promise<void>;
+    const gateway: ChannelGatewayPort = {
+      provider: "mock",
+      async start(onEvent) {
+        emit = async (ev) => {
+          await onEvent(ev);
+        };
+      },
+      async stop() {},
+      async sendMessage() {
+        return { delivered: true, msgId: "om_reply" };
+      },
+    };
+    const orch = new ChatProxyOrchestrator({
+      gateway,
+      runtime,
+      policy,
+    });
+    await orch.start();
+
+    try {
+      // Seed an interactive session in oc_rd_group from authorized @rd user
+      await emit(
+        makeMsg({
+          msgId: "m_rd_1",
+          chatId: "oc_rd_group",
+          chatType: "group",
+          senderId: "ou_rd_1",
+          atMe: true,
+          content: "@kk 帮我查一下",
+        })
+      );
+      await waitFor(() => runtime.listSessions().some((s) => s.metadata.chatId === "oc_rd_group"));
+
+      // Denied user CANNOT /clear oc_rd_group
+      await emit(
+        makeMsg({
+          msgId: "m_denied_clear",
+          chatId: "oc_rd_group",
+          chatType: "group",
+          senderId: "ou_blocked",
+          content: "/clear",
+        })
+      );
+      assert.ok(runtime.listSessions().some((s) => s.metadata.chatId === "oc_rd_group"));
+
+      // Unconfigured user CANNOT /clear oc_rd_group
+      await emit(
+        makeMsg({
+          msgId: "m_stranger_clear",
+          chatId: "oc_rd_group",
+          chatType: "group",
+          senderId: "ou_stranger",
+          content: "/clear",
+        })
+      );
+      assert.ok(runtime.listSessions().some((s) => s.metadata.chatId === "oc_rd_group"));
+
+      // Authorized @rd user CAN /stop and `@kk /clear` oc_rd_group
+      await emit(
+        makeMsg({
+          msgId: "m_rd_stop",
+          chatId: "oc_rd_group",
+          chatType: "group",
+          senderId: "ou_rd_1",
+          content: "/stop",
+        })
+      );
+      await emit(
+        makeMsg({
+          msgId: "m_rd_clear",
+          chatId: "oc_rd_group",
+          chatType: "group",
+          senderId: "ou_rd_1",
+          atMe: true,
+          content: "@kk /clear",
+        })
+      );
+      assert.ok(!runtime.listSessions().some((s) => s.metadata.chatId === "oc_rd_group"));
+
+      // Non-owner in stealth observation group CANNOT use /stop or /clear
+      const watchMsg = makeMsg({
+        msgId: "m_watch_clear",
+        chatId: "oc_watch_group",
+        chatType: "group",
+        senderId: "ou_rd_1",
+        content: "/clear",
+      });
+      assert.equal(policy.canUseControlCommands(watchMsg), false);
+
+      // Owner CAN still use /stop and /clear anywhere (including stealth watch group)
+      const ownerWatchMsg = makeMsg({
+        msgId: "m_owner_watch_clear",
+        chatId: "oc_watch_group",
+        chatType: "group",
+        senderId: "ou_owner",
+        isSelfAccount: true,
+        content: "/clear",
+      });
+      assert.equal(policy.canUseControlCommands(ownerWatchMsg), true);
+
+      // Verify inbound audit logged both authorized control_cmd events
+      const audits = orch.chatStore.listInboundAudit({ verdict: "control_cmd", limit: 20 });
+      assert.ok(audits.some((a) => a.msgId === "m_rd_stop" && a.ruleName === "builtin:/stop"));
+      assert.ok(audits.some((a) => a.msgId === "m_rd_clear" && a.ruleName === "builtin:/clear"));
+    } finally {
+      await orch.stop();
+      store.close();
+    }
+  });
 });
 
 describe("v0.3 YAML ConfigLoader & PolicyHotReloader", () => {

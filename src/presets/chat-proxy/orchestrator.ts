@@ -77,7 +77,7 @@ export interface ChatProxyOrchestratorOptions {
   interceptors?: ChatEventInterceptor[];
   /** Non-blocking side-channel observers (e.g. realtime Wiki link ingest). */
   observers?: ChatEventObserver[];
-  /** Enable built-in owner `/stop` and `/clear` control commands. Defaults to `true`. */
+  /** Enable built-in `/stop` and `/clear` control commands for authorized interactive users and owner. Defaults to `true`. */
   enableBuiltInControlCommands?: boolean;
   coalescerConfig?: CoalescerConfig;
   ackReactionEmoji?: string;
@@ -395,9 +395,12 @@ export class ChatProxyOrchestrator {
       }
     }
 
-    // 3. Built-in owner control commands (`/stop`, `/clear`)
-    if (this.opts.enableBuiltInControlCommands !== false && this.opts.policy.isOwner(event.sender.id)) {
-      const trimmed = event.message.content.trim();
+    // 3. Built-in control commands (`/stop`, `/clear`) for owner and authorized interactive users
+    if (this.opts.enableBuiltInControlCommands !== false && this.opts.policy.canUseControlCommands(event)) {
+      const rawTrimmed = event.message.content.trim();
+      const trimmed = event.flags.atMe
+        ? rawTrimmed.replace(/^(?:@\S+\s+)+/, "").trim()
+        : rawTrimmed;
       if (trimmed === "/stop") {
         this.chatStore.recordInboundAudit({
           ...baseAudit,
@@ -421,6 +424,16 @@ export class ChatProxyOrchestrator {
           verdict: "control_cmd",
           ruleName: "builtin:/clear",
         });
+        // Cancel any in-flight turn or pending observation first so it cannot race and re-persist the old session
+        this.runtime.cancelWhere((state) => {
+          const m = state.session.metadata;
+          return (
+            m?.accountId === event.accountId &&
+            m?.chatId === event.message.chatId &&
+            m?.anchor === event.message.anchor
+          );
+        });
+        this.coalescer.cancelObservation(event.accountId, event.message.chatId, event.message.anchor);
         const sessions = this.runtime.listSessions(500);
         for (const s of sessions) {
           if (

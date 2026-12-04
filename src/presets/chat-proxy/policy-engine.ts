@@ -218,6 +218,42 @@ export class PolicyEngine {
     return this.config.ownerIds.includes(actorId);
   }
 
+  /**
+   * Returns `true` if the sender is authorized to invoke built-in session control
+   * commands (`/stop`, `/clear`) in the current chat:
+   * - `owner` is always allowed in any chat (including stealth observation chats).
+   * - Non-owners are allowed if they match an `interactive` rule for `(who, where)`
+   *   and are not blocked by an earlier `deny`/`ignore` rule.
+   * - Non-owners in `observation` (stealth) or unconfigured chats are never allowed.
+   */
+  canUseControlCommands(event: InboundMessageEvent): boolean {
+    if (this.isOwner(event.sender.id)) return true;
+    const isSelfChat = Boolean(event.conversation.isSelfChat);
+    const principal: PersonalPrincipal = {
+      accountId: event.accountId,
+      actorId: event.sender.id,
+      actorName: event.sender.name,
+      isOwner: false,
+      isSelfChat,
+      isExternalActor: event.sender.isExternal,
+      isExternalChat: event.conversation.isExternal,
+      chatType: isSelfChat ? "self" : event.message.chatType,
+      trigger: "command",
+    };
+
+    for (const rule of this.config.rules) {
+      if (!this.matchesWho(rule.who, principal)) continue;
+      if (!this.matchesWhere(rule.where, event, isSelfChat)) continue;
+      if ((rule.mode === "deny" || rule.mode === "ignore") && !rule.trigger.startsWith("command:")) {
+        return false;
+      }
+      if (rule.mode === "interactive") {
+        return true;
+      }
+    }
+    return false;
+  }
+
   extractMatchingCommand(text: string): { command: string; rest: string } | null {
     const trimmed = text.trim();
     if (!trimmed.startsWith("/")) return null;
