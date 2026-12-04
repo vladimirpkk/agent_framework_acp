@@ -11,7 +11,13 @@ export function buildChatTurnEnvelope(args: {
   grant: TurnGrant;
   principal: PersonalPrincipal;
   events: InboundMessageEvent[];
-  historyNotes?: Array<{ text: string; timestampMs: number; actorId: string; actorName?: string }>;
+  historyNotes?: Array<{
+    msgId?: string;
+    text: string;
+    timestampMs: number;
+    actorId: string;
+    actorName?: string;
+  }>;
   ledgerNotes?: Array<{ summary: string; createdAtMs: number; sentMsgId: string }>;
 }): TurnInputEnvelope {
   const { traceId, sessionKey, grant, principal, events, historyNotes = [], ledgerNotes = [] } = args;
@@ -24,7 +30,7 @@ export function buildChatTurnEnvelope(args: {
 
   for (const h of historyNotes) {
     items.push({
-      id: `hist:${h.timestampMs}:${h.actorId}`,
+      id: h.msgId ?? `hist:${h.timestampMs}:${h.actorId}`,
       producer: "human",
       integrity: "adapter_asserted",
       relation: "conversation_history",

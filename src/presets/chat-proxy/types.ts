@@ -226,6 +226,35 @@ export interface ChatMeta {
   isSelfChat: boolean;
 }
 
+export interface ChatMemberItem {
+  userId: string;
+  name: string;
+  isBot?: boolean;
+}
+
+export interface DirectorySearchItem {
+  kind: "user" | "group";
+  id: string;
+  name: string;
+  summary?: string;
+}
+
+export interface ForwardMessagesRequest {
+  messageIds: string[];
+  targetChatId?: string;
+  targetUserId?: string;
+  merge?: boolean;
+  idempotencyKey: string;
+}
+
+export interface ForwardMessagesResult {
+  delivered: boolean;
+  targetChatId?: string;
+  msgIds?: string[];
+  notDelivered?: boolean;
+  errorCode?: string;
+}
+
 export interface OwnerNotification {
   kind: "draft_approval" | "permission_approval" | "escalation" | "whisper" | "alert";
   title: string;
@@ -244,11 +273,17 @@ export interface ChannelGatewayPort {
   stop(): Promise<void>;
   ackEvent?(seq: number): Promise<void>;
   sendMessage(msg: OutboundMessage, signal?: AbortSignal): Promise<OutboundSendResult>;
+  forwardMessages?(
+    req: ForwardMessagesRequest,
+    signal?: AbortSignal
+  ): Promise<ForwardMessagesResult>;
   addReaction?(msgId: string, emoji: string): Promise<void>;
   removeReaction?(msgId: string, emoji: string): Promise<void>;
   getMessageLink?(chatId: string, msgId: string): Promise<string | undefined>;
   queryContext?(query: ContextQuery, signal?: AbortSignal): Promise<ContextPage>;
   getChatMeta?(chatId: string): Promise<ChatMeta>;
+  listChatMembers?(chatId: string, query?: string, limit?: number): Promise<ChatMemberItem[]>;
+  searchDirectory?(query: string, limit?: number): Promise<DirectorySearchItem[]>;
 }
 
 export interface OwnerNotifyPort {

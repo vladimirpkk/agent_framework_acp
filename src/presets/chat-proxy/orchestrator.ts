@@ -660,6 +660,7 @@ export class ChatProxyOrchestrator {
       this.opts.ackReactionEmoji ?? "THINKING",
       !grant.stealth
     );
+    let forwardAttemptCount = 0;
 
     const chatTools = buildChatSessionTools({
       grant,
@@ -672,6 +673,7 @@ export class ChatProxyOrchestrator {
           replyMode: args.replyMode ?? (batch.anchor !== "main" ? "thread" : "quote"),
           format: args.format ?? "text",
           text: args.text,
+          mentions: args.mentions,
           imagePath: args.imagePath,
           filePath: args.filePath,
           idempotencyKey: `${traceId}:send:${outputCtrl.getStats().attemptedCount + 1}`,
@@ -791,6 +793,46 @@ export class ChatProxyOrchestrator {
               messageId: args.messageId,
             })
         : undefined,
+      onListChatMembers: this.opts.gateway.listChatMembers
+        ? async (args) =>
+            this.opts.gateway.listChatMembers!(batch.chatId, args.query, args.limit)
+        : undefined,
+      onSearchDirectory:
+        batch.principal.isOwner && this.opts.gateway.searchDirectory
+          ? async (args) => this.opts.gateway.searchDirectory!(args.query, args.limit)
+          : undefined,
+      onForwardMessages:
+        batch.principal.isOwner &&
+        grant.allowedOutputPorts.includes("direct_reply") &&
+        this.opts.gateway.forwardMessages
+          ? async (args) => {
+              if (!outputCtrl.hasPort("direct_reply")) {
+                return { ok: false, error: "port_not_granted:direct_reply" };
+              }
+              if (this.opts.policy.getPolicyRevision() !== grant.policyRevision) {
+                return { ok: false, error: "policy_revision_changed_before_delivery" };
+              }
+              if (this.yieldedKeys.has(yieldScope)) {
+                return { ok: false, error: "owner_yielded_before_delivery" };
+              }
+              markAllSideEffect();
+              forwardAttemptCount += 1;
+              if (forwardAttemptCount > 5) {
+                return { ok: false, error: "max_forwards_per_run_exceeded" };
+              }
+              const res = await this.opts.gateway.forwardMessages!({
+                messageIds: args.messageIds,
+                targetChatId: args.targetChatId,
+                targetUserId: args.targetUserId,
+                merge: args.merge,
+                idempotencyKey: `${traceId}:forward:${forwardAttemptCount}`,
+              });
+              if (!res.delivered) {
+                return { ok: false, error: res.errorCode ?? "gateway_forward_failed" };
+              }
+              return { ok: true, result: res };
+            }
+          : undefined,
     });
 
     const extraTools = this.opts.extraToolsProvider?.(grant) ?? [];
@@ -865,6 +907,7 @@ export class ChatProxyOrchestrator {
         },
         buildPrompt: async ({ existingSession, handle, signal }) => {
           let historyNotes: Array<{
+            msgId?: string;
             text: string;
             timestampMs: number;
             actorId: string;
@@ -883,6 +926,7 @@ export class ChatProxyOrchestrator {
                 historyNotes = page.messages
                   .filter((m) => !currentIds.has(m.msgId))
                   .map((m) => ({
+                    msgId: m.msgId,
                     text: m.text,
                     timestampMs: m.timestampMs,
                     actorId: m.senderId,

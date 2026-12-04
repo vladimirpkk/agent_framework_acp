@@ -7,7 +7,10 @@ import type {
   SessionTool,
 } from "../../kernel/types.js";
 import type {
+  ChatMemberItem,
   ContextPage,
+  DirectorySearchItem,
+  ForwardMessagesResult,
   OutboundMessage,
   OwnerNotifyPort,
   TurnGrant,
@@ -20,6 +23,7 @@ export interface ChatToolHandlers {
     replyMode?: OutboundMessage["replyMode"];
     format?: OutboundMessage["format"];
     quoteMsgId?: string;
+    mentions?: Array<{ userId: string; name?: string }>;
     imagePath?: string;
     filePath?: string;
   }) => Promise<{ ok: boolean; msgId?: string; skippedReason?: string; error?: string }>;
@@ -43,6 +47,20 @@ export interface ChatToolHandlers {
     limit?: number;
     messageId?: string;
   }) => Promise<ContextPage>;
+  onListChatMembers?: (args: {
+    query?: string;
+    limit?: number;
+  }) => Promise<ChatMemberItem[]>;
+  onSearchDirectory?: (args: {
+    query: string;
+    limit?: number;
+  }) => Promise<DirectorySearchItem[]>;
+  onForwardMessages?: (args: {
+    messageIds: string[];
+    targetChatId?: string;
+    targetUserId?: string;
+    merge?: boolean;
+  }) => Promise<{ ok: boolean; result?: ForwardMessagesResult; error?: string }>;
 }
 
 const CHAT_BUILT_IN_TOOL_NAMES = new Set([
@@ -51,6 +69,9 @@ const CHAT_BUILT_IN_TOOL_NAMES = new Set([
   "whisper_owner",
   "record_state",
   "get_context",
+  "list_chat_members",
+  "search_directory",
+  "forward_message",
   "ask_human",
 ]);
 
@@ -67,7 +88,7 @@ export function buildChatSessionTools(handlers: ChatToolHandlers): SessionTool[]
       definition: {
         name: "send_message",
         description:
-          "Send a direct reply to the current authorized chat/thread. Call this instead of relying on raw text output.",
+          "Send a direct reply to the current authorized chat/thread. Supports real @mentions by passing `mentions` (use `list_chat_members` or message sender IDs to obtain `user_id`). Call this instead of relying on raw text output.",
         inputSchema: {
           type: "object",
           properties: {
@@ -75,6 +96,19 @@ export function buildChatSessionTools(handlers: ChatToolHandlers): SessionTool[]
             reply_mode: { type: "string", enum: ["plain", "quote", "thread"] },
             format: { type: "string", enum: ["text", "markdown"] },
             quote_msg_id: { type: "string" },
+            mentions: {
+              type: "array",
+              description:
+                "Optional list of users to truly @-mention. If `@name` appears in `text`, it becomes a real mention tag; otherwise it is prepended.",
+              items: {
+                type: "object",
+                properties: {
+                  user_id: { type: "string", description: "Target user ID." },
+                  name: { type: "string", description: "Optional display name matching @name in text." },
+                },
+                required: ["user_id"],
+              },
+            },
             image_path: { type: "string" },
             file_path: { type: "string" },
           },
@@ -86,11 +120,13 @@ export function buildChatSessionTools(handlers: ChatToolHandlers): SessionTool[]
         if (!text.trim() && !args.image_path && !args.file_path) {
           return mcpError("invalid_arguments:text_or_attachment_required");
         }
+        const mentions = parseMentions(args.mentions);
         const res = await handlers.onSendMessage({
           text,
           replyMode: parseReplyMode(args.reply_mode),
           format: args.format === "markdown" ? "markdown" : "text",
           quoteMsgId: typeof args.quote_msg_id === "string" ? args.quote_msg_id : undefined,
+          mentions,
           imagePath: typeof args.image_path === "string" ? args.image_path : undefined,
           filePath: typeof args.file_path === "string" ? args.file_path : undefined,
         });
@@ -222,6 +258,122 @@ export function buildChatSessionTools(handlers: ChatToolHandlers): SessionTool[]
     });
   }
 
+  if (handlers.onListChatMembers) {
+    tools.push({
+      definition: {
+        name: "list_chat_members",
+        description:
+          "List or filter members of the CURRENT chat to find a person's `userId` and display `name` for `@mentions`.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            query: { type: "string", description: "Optional substring filter on member name." },
+            limit: { type: "number", description: "Max members to return (1-200, default 50)." },
+          },
+        },
+      },
+      handler: async (args) => {
+        const limit =
+          typeof args.limit === "number" && Number.isFinite(args.limit)
+            ? Math.max(1, Math.min(200, Math.floor(args.limit)))
+            : 50;
+        const members = await handlers.onListChatMembers!({
+          query: typeof args.query === "string" && args.query.trim() ? args.query.trim() : undefined,
+          limit,
+        });
+        return mcpOkJson({ members });
+      },
+    });
+  }
+
+  if (handlers.onSearchDirectory) {
+    tools.push({
+      definition: {
+        name: "search_directory",
+        description:
+          "Owner-only: search users (returns userId) and groups (returns chatId) across the directory by name/keyword, e.g. to find who to @mention or where to forward messages.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            query: { type: "string", description: "Name or keyword to search." },
+            limit: { type: "number", description: "Max results (1-30, default 10)." },
+          },
+          required: ["query"],
+        },
+      },
+      handler: async (args) => {
+        const query = typeof args.query === "string" ? args.query.trim() : "";
+        if (!query) return mcpError("invalid_arguments:query_required");
+        const limit =
+          typeof args.limit === "number" && Number.isFinite(args.limit)
+            ? Math.max(1, Math.min(30, Math.floor(args.limit)))
+            : 10;
+        const results = await handlers.onSearchDirectory!({ query, limit });
+        return mcpOkJson({ results });
+      },
+    });
+  }
+
+  if (grant.allowedOutputPorts.includes("direct_reply") && handlers.onForwardMessages) {
+    tools.push({
+      definition: {
+        name: "forward_message",
+        description:
+          "Owner-only: forward one or more messages (by message_ids) to another chat (`target_chat_id`) or user DM (`target_user_id`). Set `merge=true` to combine multiple messages into one merge-forward card.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            message_ids: {
+              type: "array",
+              items: { type: "string" },
+              description: "Message IDs to forward.",
+            },
+            target_chat_id: {
+              type: "string",
+              description: "Destination chat/group ID (use this OR target_user_id).",
+            },
+            target_user_id: {
+              type: "string",
+              description: "Destination user ID; gateway resolves/opens the 1:1 DM chat.",
+            },
+            merge: {
+              type: "boolean",
+              description: "If true, merge-forward into one combined chat-record card (messages must come from the same chat).",
+            },
+          },
+          required: ["message_ids"],
+        },
+      },
+      handler: async (args) => {
+        const rawIds = Array.isArray(args.message_ids) ? args.message_ids : [];
+        const messageIds = rawIds
+          .map((x) => (typeof x === "string" || typeof x === "number" ? String(x).trim() : ""))
+          .filter(Boolean);
+        if (messageIds.length === 0) {
+          return mcpError("invalid_arguments:message_ids_required");
+        }
+        const targetChatId =
+          typeof args.target_chat_id === "string" && args.target_chat_id.trim()
+            ? args.target_chat_id.trim()
+            : undefined;
+        const targetUserId =
+          typeof args.target_user_id === "string" && args.target_user_id.trim()
+            ? args.target_user_id.trim()
+            : undefined;
+        if (!targetChatId && !targetUserId) {
+          return mcpError("invalid_arguments:target_chat_id_or_target_user_id_required");
+        }
+        const res = await handlers.onForwardMessages!({
+          messageIds,
+          targetChatId,
+          targetUserId,
+          merge: Boolean(args.merge),
+        });
+        return res.ok ? mcpOkJson(res.result ?? res) : mcpError(res.error ?? "forward_message_failed");
+      },
+    });
+  }
+
   return tools;
 }
 
@@ -315,4 +467,20 @@ export function createOwnerNotifyEscalationBridge(
 function parseReplyMode(val: unknown): OutboundMessage["replyMode"] {
   if (val === "plain" || val === "quote" || val === "thread") return val;
   return undefined;
+}
+
+function parseMentions(val: unknown): Array<{ userId: string; name?: string }> | undefined {
+  if (!Array.isArray(val) || val.length === 0) return undefined;
+  const out: Array<{ userId: string; name?: string }> = [];
+  for (const item of val) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const rawId = rec.user_id ?? rec.userId;
+    const userId =
+      typeof rawId === "string" || typeof rawId === "number" ? String(rawId).trim() : "";
+    if (!userId) continue;
+    const name = typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : undefined;
+    out.push({ userId, name });
+  }
+  return out.length > 0 ? out : undefined;
 }
