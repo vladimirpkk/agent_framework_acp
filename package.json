@@ -4,20 +4,20 @@
   "private": true,
   "type": "module",
   "description": "Universal ACP Session Runtime Kernel with pluggable domain presets (including Chat / Personal Proxy)",
-  "main": "./dist/index.js",
-  "types": "./dist/index.d.ts",
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "types": "./dist/src/index.d.ts",
+      "import": "./dist/src/index.js"
     },
     "./kernel": {
-      "types": "./dist/kernel/index.d.ts",
-      "import": "./dist/kernel/index.js"
+      "types": "./dist/src/kernel/index.d.ts",
+      "import": "./dist/src/kernel/index.js"
     },
     "./presets/chat-proxy": {
-      "types": "./dist/presets/chat-proxy/index.d.ts",
-      "import": "./dist/presets/chat-proxy/index.js"
+      "types": "./dist/src/presets/chat-proxy/index.d.ts",
+      "import": "./dist/src/presets/chat-proxy/index.js"
     }
   },
   "scripts": {
