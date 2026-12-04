@@ -123,7 +123,7 @@ export class AdminHttpServer {
     if (this.opts.corsOrigin) {
       res.setHeader("access-control-allow-origin", this.opts.corsOrigin);
       res.setHeader("access-control-allow-headers", "authorization, content-type");
-      res.setHeader("access-control-allow-methods", "GET, POST, PUT, DELETE, OPTIONS");
+      res.setHeader("access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
       if (req.method === "OPTIONS") {
         res.writeHead(204);
         res.end();
@@ -346,6 +346,20 @@ export class AdminHttpServer {
         const windowHours = clampInt(url.searchParams.get("windowHours"), 24 * 7, 1, 24 * 90);
         const sinceMs = Date.now() - windowHours * 3600_000;
         sendJson(res, 200, { stats: this.opts.runtime.audit.getToolStats(sinceMs) });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/audit/retrievals") {
+        const sinceMs = parseOptionalInt(url.searchParams.get("sinceMs"));
+        const retrievals = this.opts.runtime.audit.listRetrievals({
+          traceId: url.searchParams.get("traceId") ?? undefined,
+          sessionKey: url.searchParams.get("sessionKey") ?? undefined,
+          mode: url.searchParams.get("mode") ?? undefined,
+          sinceMs,
+          limit: clampInt(url.searchParams.get("limit"), 100, 1, 500),
+          offset: clampInt(url.searchParams.get("offset"), 0, 0, 100_000),
+        });
+        sendJson(res, 200, { retrievals });
         return;
       }
 

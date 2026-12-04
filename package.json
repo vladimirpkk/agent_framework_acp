@@ -1,6 +1,6 @@
 {
   "name": "agent-framework-acp",
-  "version": "0.5.2",
+  "version": "0.6.0",
   "private": true,
   "type": "module",
   "description": "Universal ACP Session Runtime Kernel with pluggable domain presets (including Chat / Personal Proxy)",
@@ -18,6 +18,10 @@
     "./presets/chat-proxy": {
       "types": "./dist/src/presets/chat-proxy/index.d.ts",
       "import": "./dist/src/presets/chat-proxy/index.js"
+    },
+    "./presets/cognitive-memory": {
+      "types": "./dist/src/presets/cognitive-memory/index.d.ts",
+      "import": "./dist/src/presets/cognitive-memory/index.js"
     }
   },
   "scripts": {

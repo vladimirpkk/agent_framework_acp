@@ -12,6 +12,8 @@ import {
   type AcpSessionHandle,
   type AcpTurnResult,
   type AcpWorkerStatus,
+  type ContextContribution,
+  type ContextProvider,
   type NormalizedAgentEvent,
   type PermissionEvaluator,
   type SessionSpec,
@@ -56,6 +58,8 @@ export interface RunTurnRequest {
   extraMcpServers?: AcpExternalMcpServer[];
   permissionEvaluator?: PermissionEvaluator;
   hooks?: TurnLifecycleHooks;
+  /** Optional turn-scoped context providers appended to runtime-level contextProviders. */
+  contextProviders?: ContextProvider[];
   /** Optional external AbortSignal (combined with runtime's own cancelTurn controller). */
   signal?: AbortSignal;
 }
@@ -68,6 +72,8 @@ export interface SessionRuntimeOptions {
   /** Named concurrency lane limits, e.g. `{ interactive: 4, observe: 2, schedule: 2 }` or `{ default: 4 }`. */
   lanes?: Record<string, number>;
   defaultLaneLimit?: number;
+  /** Optional generic Layer 1 context providers invoked before each ACP turn. */
+  contextProviders?: ContextProvider[];
   onTurnFinished?: (result: TurnExecutionResult) => void;
 }
 
@@ -414,11 +420,28 @@ export class SessionRuntime {
             signal,
           });
 
-          const prompt = req.hooks?.buildPrompt
+          let prompt = req.hooks?.buildPrompt
             ? await req.hooks.buildPrompt({ ...hookCtx, handle })
             : req.prompt;
           if (!prompt) {
             throw new Error("SessionRuntime.runTurn requires either `prompt` or `hooks.buildPrompt`");
+          }
+
+          const providers = [
+            ...(this.opts.contextProviders ?? []),
+            ...(req.contextProviders ?? []),
+          ];
+          if (providers.length > 0) {
+            prompt = await this.applyContextProviders({
+              providers,
+              traceId,
+              session,
+              sessionUuid,
+              prompt,
+              rebuilt,
+              resumed,
+              signal,
+            });
           }
 
           inputText = extractAuditInputText(prompt);
@@ -635,6 +658,106 @@ export class SessionRuntime {
       lanes: this.scheduler.getMetrics(),
       workers: this.acp.getWorkerStatuses?.() ?? [],
       persistedSessions: this.store.listSessions(500).length,
+    };
+  }
+
+  private async applyContextProviders(args: {
+    providers: ContextProvider[];
+    traceId: string;
+    session: SessionSpec;
+    sessionUuid: string;
+    prompt: string | TurnInputEnvelope;
+    rebuilt: boolean;
+    resumed: boolean;
+    signal: AbortSignal;
+  }): Promise<string | TurnInputEnvelope> {
+    let currentPrompt = args.prompt;
+    const contributions: ContextContribution[] = [];
+
+    for (const provider of args.providers) {
+      const started = Date.now();
+      try {
+        const contribution = await provider.buildContext({
+          traceId: args.traceId,
+          session: args.session,
+          sessionUuid: args.sessionUuid,
+          prompt: currentPrompt,
+          rebuilt: args.rebuilt,
+          resumed: args.resumed,
+          signal: args.signal,
+        });
+        if (!contribution) continue;
+        contributions.push(contribution);
+
+        if (contribution.retrievalFunnel) {
+          const funnelId = this.audit.recordRetrieval({
+            ...contribution.retrievalFunnel,
+            traceId: contribution.retrievalFunnel.traceId ?? args.traceId,
+            sessionKey: contribution.retrievalFunnel.sessionKey ?? args.session.sessionKey,
+            provider: contribution.retrievalFunnel.provider ?? contribution.provider ?? provider.name,
+          });
+          this.audit.recordTurnEvent({
+            traceId: args.traceId,
+            sessionKey: args.session.sessionKey,
+            kind: "context_retrieval",
+            title: `${contribution.provider} (${contribution.retrievalFunnel.mode})`,
+            durationMs: contribution.retrievalFunnel.durationMs ?? Date.now() - started,
+            payload: {
+              retrievalId: funnelId,
+              mode: contribution.retrievalFunnel.mode,
+              candidateCount: contribution.retrievalFunnel.candidateCount,
+              selectedCount: contribution.retrievalFunnel.selectedIds.length,
+              fallbackUsed: contribution.retrievalFunnel.fallbackUsed,
+            },
+          });
+        }
+      } catch (err) {
+        this.audit.recordTurnEvent({
+          traceId: args.traceId,
+          sessionKey: args.session.sessionKey,
+          kind: "context_provider_error",
+          title: provider.name,
+          durationMs: Date.now() - started,
+          isError: true,
+          payload: { error: err instanceof Error ? err.message : String(err) },
+        });
+      }
+    }
+
+    if (contributions.length === 0) return currentPrompt;
+
+    if (typeof currentPrompt === "string") {
+      const blocks = contributions
+        .filter((c) => c.text && c.text.trim())
+        .map((c) => `[Context: ${c.provider}]\n${c.text!.trim()}`);
+      if (blocks.length === 0) return currentPrompt;
+      return `${blocks.join("\n\n")}\n\n${currentPrompt}`;
+    }
+
+    const extraItems = contributions
+      .filter((c) => c.text && c.text.trim())
+      .map((c, idx) => ({
+        id: `ctx_${args.traceId}_${idx}`,
+        producer: "system" as const,
+        integrity: "trusted" as const,
+        relation: `context_provider:${c.provider}`,
+        instructionScope: "context_only" as const,
+        timestampMs: Date.now(),
+        text: c.text!.trim(),
+        metadata: c.metadata,
+      }));
+
+    const mergedMeta: Record<string, unknown> = { ...(currentPrompt.context ?? {}) };
+    for (const c of contributions) {
+      if (c.metadata) {
+        mergedMeta[`context_${c.provider}`] = c.metadata;
+      }
+    }
+
+    return {
+      ...currentPrompt,
+      context: mergedMeta,
+      items: [...extraItems, ...currentPrompt.items],
     };
   }
 }

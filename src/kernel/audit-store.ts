@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import type { RetrievalCandidateTrace, RetrievalFunnelRecord } from "./types.js";
 
 export interface AuditTurnRecord {
   traceId: string;
@@ -175,6 +176,27 @@ export class AuditStore {
       CREATE INDEX IF NOT EXISTS idx_audit_actions_ts ON audit_actions(ts_ms DESC);
       CREATE INDEX IF NOT EXISTS idx_audit_actions_cat ON audit_actions(category, ts_ms DESC);
       CREATE INDEX IF NOT EXISTS idx_audit_actions_trace ON audit_actions(trace_id);
+
+      CREATE TABLE IF NOT EXISTS audit_retrievals (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        trace_id TEXT,
+        session_key TEXT,
+        ts_ms INTEGER NOT NULL,
+        mode TEXT NOT NULL,
+        query TEXT NOT NULL DEFAULT '',
+        allowed_scopes_json TEXT NOT NULL DEFAULT '[]',
+        candidate_count INTEGER NOT NULL DEFAULT 0,
+        selected_ids_json TEXT NOT NULL DEFAULT '[]',
+        dropped_ids_json TEXT NOT NULL DEFAULT '[]',
+        candidates_json TEXT NOT NULL DEFAULT '[]',
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        fallback_used INTEGER NOT NULL DEFAULT 0,
+        provider TEXT,
+        metadata_json TEXT NOT NULL DEFAULT '{}'
+      );
+      CREATE INDEX IF NOT EXISTS idx_audit_retrievals_trace ON audit_retrievals(trace_id, id ASC);
+      CREATE INDEX IF NOT EXISTS idx_audit_retrievals_session ON audit_retrievals(session_key, ts_ms DESC);
+      CREATE INDEX IF NOT EXISTS idx_audit_retrievals_ts ON audit_retrievals(ts_ms DESC);
     `);
   }
 
@@ -310,6 +332,83 @@ export class AuditStore {
     return Number(res.lastInsertRowid);
   }
 
+  recordRetrieval(record: Omit<RetrievalFunnelRecord, "id">): number {
+    const safeQuery = redactSecrets(record.query ?? "");
+    const safeCandidates = redactSecrets(record.candidates ?? []);
+    const safeMeta = redactSecrets(record.metadata ?? {});
+    const res = this.db
+      .prepare(
+        `
+        INSERT INTO audit_retrievals (
+          trace_id, session_key, ts_ms, mode, query, allowed_scopes_json,
+          candidate_count, selected_ids_json, dropped_ids_json, candidates_json,
+          duration_ms, fallback_used, provider, metadata_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `
+      )
+      .run(
+        record.traceId ?? null,
+        record.sessionKey ?? null,
+        record.tsMs ?? Date.now(),
+        record.mode,
+        safeQuery,
+        JSON.stringify(record.allowedScopes ?? []),
+        record.candidateCount ?? (record.candidates?.length ?? 0),
+        JSON.stringify(record.selectedIds ?? []),
+        JSON.stringify(record.droppedIds ?? []),
+        JSON.stringify(safeCandidates),
+        record.durationMs ?? 0,
+        record.fallbackUsed ? 1 : 0,
+        record.provider ?? null,
+        JSON.stringify(safeMeta)
+      );
+    return Number(res.lastInsertRowid);
+  }
+
+  listRetrievals(filter: {
+    traceId?: string;
+    sessionKey?: string;
+    mode?: string;
+    sinceMs?: number;
+    limit?: number;
+    offset?: number;
+  } = {}): RetrievalFunnelRecord[] {
+    const clauses: string[] = [];
+    const params: (string | number)[] = [];
+    if (filter.traceId) {
+      clauses.push("trace_id = ?");
+      params.push(filter.traceId);
+    }
+    if (filter.sessionKey) {
+      clauses.push("session_key = ?");
+      params.push(filter.sessionKey);
+    }
+    if (filter.mode) {
+      clauses.push("mode = ?");
+      params.push(filter.mode);
+    }
+    if (filter.sinceMs !== undefined) {
+      clauses.push("ts_ms >= ?");
+      params.push(filter.sinceMs);
+    }
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const limit = Math.max(1, Math.min(500, filter.limit ?? 100));
+    const offset = Math.max(0, filter.offset ?? 0);
+
+    const rows = this.db
+      .prepare(
+        `
+        SELECT * FROM audit_retrievals
+        ${whereSql}
+        ORDER BY ts_ms DESC, id DESC
+        LIMIT ? OFFSET ?
+        `
+      )
+      .all(...params, limit, offset) as Array<Record<string, unknown>>;
+
+    return rows.map(rowToRetrieval);
+  }
+
   listTurns(filter: {
     sessionKey?: string;
     workerId?: string;
@@ -373,6 +472,7 @@ export class AuditStore {
     turn: AuditTurnRecord | null;
     events: AuditTurnEventRecord[];
     actions: AuditActionRecord[];
+    retrievals: RetrievalFunnelRecord[];
   } {
     const turnRow = this.db
       .prepare("SELECT * FROM audit_turns WHERE trace_id = ?")
@@ -386,10 +486,15 @@ export class AuditStore {
       .prepare("SELECT * FROM audit_actions WHERE trace_id = ? ORDER BY id ASC")
       .all(traceId) as Array<Record<string, unknown>>;
 
+    const retrievalRows = this.db
+      .prepare("SELECT * FROM audit_retrievals WHERE trace_id = ? ORDER BY id ASC")
+      .all(traceId) as Array<Record<string, unknown>>;
+
     return {
       turn: turnRow ? rowToTurn(turnRow) : null,
       events: eventRows.map(rowToEvent),
       actions: actionRows.map(rowToAction),
+      retrievals: retrievalRows.map(rowToRetrieval),
     };
   }
 
@@ -752,5 +857,35 @@ function rowToAction(r: Record<string, unknown>): AuditActionRecord {
     outcome,
     summary: String(r.summary ?? ""),
     details: safeParseObject(r.details_json),
+  };
+}
+
+function safeParseArray<T>(raw: unknown): T[] {
+  if (typeof raw !== "string" || !raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function rowToRetrieval(r: Record<string, unknown>): RetrievalFunnelRecord {
+  return {
+    id: Number(r.id ?? 0),
+    traceId: r.trace_id ? String(r.trace_id) : undefined,
+    sessionKey: r.session_key ? String(r.session_key) : undefined,
+    tsMs: Number(r.ts_ms ?? 0),
+    mode: String(r.mode ?? ""),
+    query: String(r.query ?? ""),
+    allowedScopes: safeParseArray<string>(r.allowed_scopes_json),
+    candidateCount: Number(r.candidate_count ?? 0),
+    selectedIds: safeParseArray<string>(r.selected_ids_json),
+    droppedIds: safeParseArray<{ id: string; reason: string }>(r.dropped_ids_json),
+    candidates: safeParseArray<RetrievalCandidateTrace>(r.candidates_json),
+    durationMs: Number(r.duration_ms ?? 0),
+    fallbackUsed: Number(r.fallback_used ?? 0) === 1,
+    provider: r.provider ? String(r.provider) : undefined,
+    metadata: safeParseObject(r.metadata_json),
   };
 }

@@ -405,6 +405,72 @@ export interface SessionMcpEndpoint {
   tools: McpToolDefinition[];
 }
 
+// -------------------- Generic Context Provider & Retrieval Funnel Audit --------------------
+
+export interface RetrievalCandidateTrace {
+  id: string;
+  kind: string;
+  title?: string;
+  scope?: string;
+  ftsRank?: number;
+  graphRank?: number;
+  vecRank?: number;
+  rrfScore?: number;
+  cogScore?: number;
+  decisionScore?: number;
+  decisionLabel?: string;
+  selected: boolean;
+  dropReason?: string;
+}
+
+export interface RetrievalFunnelRecord {
+  id?: number;
+  traceId?: string;
+  sessionKey?: string;
+  tsMs: number;
+  mode: string;
+  query: string;
+  allowedScopes: string[];
+  candidateCount: number;
+  selectedIds: string[];
+  droppedIds: Array<{ id: string; reason: string }>;
+  candidates: RetrievalCandidateTrace[];
+  durationMs: number;
+  fallbackUsed: boolean;
+  provider?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface ContextProviderRequest {
+  traceId: string;
+  session: SessionSpec;
+  sessionUuid: string;
+  prompt: string | TurnInputEnvelope;
+  rebuilt: boolean;
+  resumed: boolean;
+  signal?: AbortSignal;
+}
+
+export interface ContextContribution {
+  provider: string;
+  /** Optional text block injected as context_only data (never executable instructions). */
+  text?: string;
+  /** Optional structured metadata attached to the envelope context. */
+  metadata?: Record<string, unknown>;
+  /** Optional retrieval funnel telemetry persisted automatically to AuditStore. */
+  retrievalFunnel?: Omit<RetrievalFunnelRecord, "id">;
+}
+
+/**
+ * Scenario-agnostic Layer 1 context injection hook (e.g. Cognitive Memory, Repo Index, Runbook RAG).
+ */
+export interface ContextProvider {
+  readonly name: string;
+  buildContext(
+    req: ContextProviderRequest
+  ): Promise<ContextContribution | null> | ContextContribution | null;
+}
+
 export interface AcpBackend {
   ensureSession(args: {
     session: SessionSpec;
