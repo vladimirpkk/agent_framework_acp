@@ -73,6 +73,11 @@ export interface PolicyConfig {
    */
   passiveRules?: RoutingRule[];
   defaultParticipation?: "ignore";
+  /**
+   * Optional signature automatically appended to every outbound agent reply
+   * (e.g. `"[from KK]"`), idempotently avoiding duplication if already present.
+   */
+  replySignature?: string;
 }
 
 export interface PolicyEvalContext {

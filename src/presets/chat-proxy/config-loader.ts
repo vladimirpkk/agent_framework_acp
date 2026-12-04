@@ -89,6 +89,7 @@ const PolicyConfigSchema = z.object({
   rules: z.array(RoutingRuleSchema),
   passiveRules: z.array(RoutingRuleSchema).optional(),
   defaultParticipation: z.literal("ignore").optional(),
+  replySignature: z.string().optional(),
 });
 
 const WorkerConfigSchema = z.object({
@@ -123,6 +124,7 @@ export function parsePolicyYaml(yamlText: string): PolicyConfig {
     rules: parsed.rules as RoutingRule[],
     passiveRules: parsed.passiveRules as RoutingRule[] | undefined,
     defaultParticipation: parsed.defaultParticipation ?? "ignore",
+    replySignature: parsed.replySignature,
   };
   validatePolicyConfig(config);
   return config;

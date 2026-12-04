@@ -264,6 +264,14 @@ export class ChatProxyOrchestrator {
     return this.opts.policy.getConfig();
   }
 
+  private applyReplySignature(text: string): string {
+    const sig = this.opts.policy.getConfig().replySignature?.trim();
+    const trimmed = text.trimEnd();
+    if (!sig || !trimmed) return text;
+    if (trimmed.endsWith(sig)) return trimmed;
+    return `${trimmed}\n\n${sig}`;
+  }
+
   updatePolicy(nextConfig: PolicyConfig): string {
     const prevRev = this.opts.policy.getPolicyRevision();
     const prevRules = this.opts.policy.getConfig().rules.length;
@@ -595,7 +603,7 @@ export class ChatProxyOrchestrator {
               anchor: claimed.anchor,
               quoteId: claimed.replyToMsgId,
               replyMode: claimed.replyToMsgId ? "quote" : "plain",
-              text: claimed.text,
+              text: this.applyReplySignature(claimed.text),
               idempotencyKey: `draft:${claimed.draftId}`,
               markAgentSent: true,
             },
@@ -771,7 +779,7 @@ export class ChatProxyOrchestrator {
           quoteId: args.quoteMsgId ?? lastEvent.message.msgId,
           replyMode: args.replyMode ?? (batch.anchor !== "main" ? "thread" : "quote"),
           format: args.format ?? "text",
-          text: args.text,
+          text: this.applyReplySignature(args.text),
           mentions: args.mentions,
           imagePath: args.imagePath,
           filePath: args.filePath,
@@ -1199,7 +1207,7 @@ export class ChatProxyOrchestrator {
         anchor: batch.anchor,
         quoteId: lastEvent.message.msgId,
         replyMode: "quote",
-        text: this.opts.fallbackReplyText,
+        text: this.applyReplySignature(this.opts.fallbackReplyText),
         idempotencyKey: `${traceId}:fallback`,
         markAgentSent: true,
       });
@@ -1345,7 +1353,7 @@ export class ChatProxyOrchestrator {
         outputCtrl.sendDirect(this.opts.gateway, {
           chatId,
           anchor,
-          text: args.text,
+          text: this.applyReplySignature(args.text),
           idempotencyKey: `${traceId}:send:${outputCtrl.getStats().attemptedCount + 1}`,
           markAgentSent: true,
         }),

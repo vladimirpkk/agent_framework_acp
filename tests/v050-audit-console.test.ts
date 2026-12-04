@@ -37,6 +37,7 @@ describe("v0.5.0 Complete Audit Store, Secret Redaction & Admin Audit APIs", () 
 
   it("persists inbound decisions, full turn transcripts, MCP tool calls, sensitive actions, analytics, and JSONL/CSV exports", async () => {
     let emit!: (ev: GatewayEvent) => Promise<void>;
+    const sentTexts: string[] = [];
     const gateway: ChannelGatewayPort = {
       provider: "mock-audit",
       async start(cb) {
@@ -45,7 +46,8 @@ describe("v0.5.0 Complete Audit Store, Secret Redaction & Admin Audit APIs", () 
         };
       },
       async stop() {},
-      async sendMessage() {
+      async sendMessage(msg) {
+        sentTexts.push(msg.text);
         return { delivered: true, msgId: "m_out_1" };
       },
       async listChatMembers() {
@@ -96,6 +98,7 @@ describe("v0.5.0 Complete Audit Store, Secret Redaction & Admin Audit APIs", () 
 
     const policy = new PolicyEngine({
       ownerIds: ["u_owner"],
+      replySignature: "[from Agent]",
       modeDefaults: {
         interactive: {
           agent: "agy",
@@ -190,6 +193,7 @@ describe("v0.5.0 Complete Audit Store, Secret Redaction & Admin Audit APIs", () 
         await new Promise((r) => setTimeout(r, 20));
       }
       assert.equal(settled.length, 1);
+      assert.equal(sentTexts[0], "Done @Alice, forwarded!\n\n[from Agent]");
 
       // 3. Query inbound audit API
       const inboundResp = (await (await fetch(`${base}/api/chat/audit/inbound`)).json()) as {
