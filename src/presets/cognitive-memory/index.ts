@@ -10,6 +10,9 @@ export * from "./task-store.js";
 export * from "./task-runner.js";
 export * from "./inbox-store.js";
 
+// Generic production pipeline (IngestionPipeline, AcpTextCompleter, SourceFetcher)
+export * from "./ingestion.js";
+
 // Layer 1 ContextProvider adapter, Admin REST API, and offline eval harness
 export * from "./context-compiler.js";
 export * from "./admin-routes.js";

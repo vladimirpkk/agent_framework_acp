@@ -2,6 +2,7 @@ import type { AdminRouteHandler } from "../../kernel/admin-server.js";
 import type { AuditStore } from "../../kernel/audit-store.js";
 import type { DecisionEngine } from "./decision-engine.js";
 import type { InboxKind, InboxStatus, InboxStore } from "./inbox-store.js";
+import type { IngestionPipeline, RawSourceType } from "./ingestion.js";
 import type {
   MemoryKind,
   MemoryStatus,
@@ -26,6 +27,7 @@ export interface CognitiveAdminRoutesOptions {
   tasks: TaskStore;
   taskRunner?: TaskRunner;
   inbox: InboxStore;
+  ingestion?: IngestionPipeline;
   decisionEngine?: DecisionEngine;
   auditStore?: AuditStore;
 }
@@ -49,7 +51,7 @@ function adminScopeFromUrl(url: URL): AccessScope {
  * - `/api/cognitive/recall/simulate`
  */
 export function createCognitiveAdminRoutes(opts: CognitiveAdminRoutesOptions): AdminRouteHandler {
-  const { wiki, wikiVault, memories, tasks, taskRunner, inbox, decisionEngine, auditStore } = opts;
+  const { wiki, wikiVault, memories, tasks, taskRunner, inbox, ingestion, decisionEngine, auditStore } = opts;
 
   return async (ctx) => {
     const { method, pathname, url, readJson, sendJson } = ctx;
@@ -311,6 +313,66 @@ export function createCognitiveAdminRoutes(opts: CognitiveAdminRoutesOptions): A
         simulate: true,
       });
       sendJson(200, { scope, ...result });
+      return true;
+    }
+
+    // ---- Generic Production Ingestion Endpoints ----
+    if (method === "POST" && pathname === "/api/cognitive/command") {
+      if (!ingestion) {
+        sendJson(501, { error: "ingestion_not_configured" });
+        return true;
+      }
+      const body = await readJson();
+      const text = String(body.text ?? "").trim();
+      if (!text) {
+        sendJson(400, { error: "text_required" });
+        return true;
+      }
+      const report = await ingestion.ingestCommand(text, {
+        ring:
+          typeof body.ring === "string" && isValidVisibilityRing(body.ring) ? body.ring : undefined,
+        chatId: typeof body.chatId === "string" ? body.chatId : undefined,
+        author: typeof body.author === "string" ? body.author : "admin",
+      });
+      sendJson(report ? 200 : 400, report ? { report } : { error: "unrecognized_command" });
+      return true;
+    }
+
+    if (method === "POST" && pathname === "/api/cognitive/ingest") {
+      if (!ingestion) {
+        sendJson(501, { error: "ingestion_not_configured" });
+        return true;
+      }
+      const body = await readJson();
+      if (typeof body.uri === "string" && body.uri.trim()) {
+        const report = await ingestion.ingestUri(body.uri.trim(), {
+          defaultRing:
+            typeof body.ring === "string" && isValidVisibilityRing(body.ring) ? body.ring : undefined,
+          chatId: typeof body.chatId === "string" ? body.chatId : undefined,
+          author: typeof body.author === "string" ? body.author : "admin",
+        });
+        sendJson(200, { report });
+        return true;
+      }
+      const text = String(body.text ?? "").trim();
+      if (!text) {
+        sendJson(400, { error: "uri_or_text_required" });
+        return true;
+      }
+      const report = await ingestion.ingest({
+        sourceType: (typeof body.sourceType === "string" ? body.sourceType : "document") as RawSourceType,
+        sourceId: typeof body.sourceId === "string" ? body.sourceId : `api:${Date.now()}`,
+        revision: typeof body.revision === "string" ? body.revision : undefined,
+        sourceRef: typeof body.sourceRef === "string" ? body.sourceRef : "api:ingest",
+        ring:
+          typeof body.ring === "string" && isValidVisibilityRing(body.ring) ? body.ring : undefined,
+        secLabel: typeof body.secLabel === "string" ? body.secLabel : undefined,
+        chatId: typeof body.chatId === "string" ? body.chatId : undefined,
+        threadRef: typeof body.threadRef === "string" ? body.threadRef : undefined,
+        title: typeof body.title === "string" ? body.title : undefined,
+        text,
+      });
+      sendJson(200, { report });
       return true;
     }
 

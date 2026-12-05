@@ -1,0 +1,328 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import {
+  AdminHttpServer,
+  SessionRuntime,
+  type AcpBackend,
+  type AcpSessionHandle,
+  type AcpTurnInput,
+  type AcpTurnResult,
+} from "../src/kernel/index.js";
+import {
+  AcpTextCompleter,
+  GitWikiVault,
+  InboxStore,
+  IngestionPipeline,
+  LlmSignalExtractor,
+  LocalMarkdownFetcher,
+  MemoryStore,
+  TaskStore,
+  WikiStore,
+  buildAccessScope,
+  createCognitiveAdminRoutes,
+  parseIngestionPolicyYaml,
+} from "../src/presets/cognitive-memory/index.js";
+
+class CapturingMockAcpBackend implements AcpBackend {
+  lastInput?: AcpTurnInput;
+  callCount = 0;
+  replyText = "{}";
+
+  async ensureSession(args: {
+    session: { sessionKey: string; agent: string };
+    sessionUuid: string;
+  }): Promise<AcpSessionHandle> {
+    return {
+      workerId: args.session.agent,
+      sessionKey: args.session.sessionKey,
+      sessionUuid: args.sessionUuid,
+      acpSessionId: `acp_${args.sessionUuid.slice(0, 8)}`,
+      resumed: false,
+      rebuilt: false,
+    };
+  }
+
+  async runTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
+    this.callCount += 1;
+    this.lastInput = input;
+    return { stopReason: "end_turn", assistantText: this.replyText, cancelled: false };
+  }
+
+  async shutdown(): Promise<void> {}
+}
+
+test("v0.7.1 AcpTextCompleter enforces isolated ingest lane, auto_deny permissions, and cleans up ephemeral session", async () => {
+  const acp = new CapturingMockAcpBackend();
+  acp.replyText = JSON.stringify({
+    memories: [{ kind: "fact", subject: "PayGW", content: "灰度比例调整为 10%" }],
+  });
+  const runtime = new SessionRuntime({ acp, lanes: { default: 4, ingest: 1 } });
+
+  const completer = new AcpTextCompleter({
+    runtime,
+    workerId: "codex-extractor",
+    lane: "ingest",
+  });
+
+  const out = await completer.complete({
+    system: "Extract JSON only",
+    user: "群里决定把 PayGW 灰度比例调整为 10%",
+    jsonMode: true,
+  });
+
+  assert.match(out, /灰度比例调整为 10%/);
+  assert.ok(acp.lastInput);
+  assert.equal(acp.lastInput.session.agent, "codex-extractor");
+  assert.equal(acp.lastInput.session.lane, "ingest");
+  assert.ok(acp.lastInput.session.sessionKey.startsWith("ingest:codex-extractor:"));
+  assert.ok(acp.lastInput.permissionEvaluator);
+  assert.equal(
+    acp.lastInput.permissionEvaluator({
+      workerId: "codex-extractor",
+      acpSessionId: "s1",
+      sessionKey: acp.lastInput.session.sessionKey,
+      traceId: "t1",
+      session: acp.lastInput.session,
+      toolTitle: "run_shell_command",
+      options: [],
+    }),
+    "auto_deny"
+  );
+
+  // Ephemeral session row MUST be cleaned up after completion!
+  assert.equal(runtime.store.listSessions(50).length, 0);
+  await runtime.stop();
+});
+
+test("v0.7.1 IngestionPipeline handles manual commands (/remember /rule /todo /forget /ingest) with 0 LLM calls", async () => {
+  const acp = new CapturingMockAcpBackend();
+  const runtime = new SessionRuntime({ acp });
+  const db = runtime.store.getDatabase();
+  const wiki = new WikiStore(db);
+  const memories = new MemoryStore(db);
+  const tasks = new TaskStore(db);
+  const inbox = new InboxStore(db);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "v071-ingest-"));
+  const wikiVault = new GitWikiVault({ rootDir: path.join(tmpDir, "wiki") });
+
+  const sampleMd = path.join(tmpDir, "search-arch.md");
+  fs.writeFileSync(
+    sampleMd,
+    [
+      "---",
+      "title: 检索架构手册",
+      "ring: team_shared",
+      "---",
+      "",
+      "## 核心链路",
+      "先过 4 环 SQL 过滤，再跑 FTS5 和 gpt-6-luna 精排。",
+    ].join("\n"),
+    "utf8"
+  );
+
+  const pipeline = new IngestionPipeline({
+    db,
+    wiki,
+    wikiVault,
+    memories,
+    tasks,
+    inbox,
+    fetchers: [new LocalMarkdownFetcher({ allowedRoots: [tmpDir] })],
+  });
+
+  try {
+    // 1. /remember with --team and [subject|alias]
+    const r1 = await pipeline.ingestCommand("/remember --team [王小明|老王] 负责结算引擎核心链路");
+    assert.equal(r1?.memoriesAdded.length, 1);
+    const teamScope = buildAccessScope({ audience: "internal_group" });
+    const found = await memories.recall({ query: "老王 结算引擎", scope: teamScope, minDecisionScore: 0.1 });
+    assert.equal(found.items.length, 1);
+    assert.equal(found.items[0]!.memory.ring, "team_shared");
+
+    // 2. /rule
+    const r2 = await pipeline.ingestCommand("/rule 汇报先写结论再贴证据");
+    assert.equal(r2?.memoriesAdded.length, 1);
+
+    // 3. /todo
+    const r3 = await pipeline.ingestCommand("/todo --p1 --cat=prd_review 周五前评审搜索改版 PRD");
+    assert.equal(r3?.tasksCreated.length, 1);
+    const taskList = tasks.list({ category: "prd_review" }, buildAccessScope({ audience: "owner_dm" }));
+    assert.equal(taskList.length, 1);
+    assert.equal(taskList[0]!.priority, "p1");
+
+    // 4. /ingest local .md file (first run indexes, second unchanged run skips!)
+    const r4 = await pipeline.ingestCommand(`/ingest ${sampleMd}`);
+    assert.equal(r4?.wikiUpdatedSlug, "topics/search-arch");
+    const r4Repeat = await pipeline.ingestCommand(`/ingest ${sampleMd}`);
+    assert.equal(r4Repeat?.skippedReason, "unchanged");
+
+    // 5. /forget retracts matching memory
+    const r5 = await pipeline.ingestCommand("/forget 老王 结算引擎");
+    assert.equal(r5?.memoriesRetracted.length, 1);
+    const afterForget = await memories.recall({ query: "老王 结算引擎", scope: teamScope, minDecisionScore: 0.1 });
+    assert.equal(afterForget.items.length, 0);
+
+    // Zero ACP calls made for manual commands!
+    assert.equal(acp.callCount, 0);
+  } finally {
+    await runtime.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v0.7.1 IngestionPipeline filters noise, enforces Inbox review for rules/tasks/conflicts, and auto-commits on resolve", async () => {
+  const acp = new CapturingMockAcpBackend();
+  const runtime = new SessionRuntime({ acp, lanes: { default: 2, ingest: 1 } });
+  const db = runtime.store.getDatabase();
+  const wiki = new WikiStore(db);
+  const memories = new MemoryStore(db);
+  const tasks = new TaskStore(db);
+  const inbox = new InboxStore(db);
+
+  const completer = new AcpTextCompleter({ runtime, workerId: "codex-extractor" });
+  const extractor = new LlmSignalExtractor(completer);
+  const policy = parseIngestionPolicyYaml(`
+manualCommands: auto_commit
+autoFacts: auto_commit
+autoPreferences: review_in_inbox
+autoTasks: review_in_inbox
+wikiUpdates: auto_commit
+supersedeConfidenceThreshold: 0.75
+`);
+
+  const pipeline = new IngestionPipeline({
+    db,
+    wiki,
+    memories,
+    tasks,
+    inbox,
+    extractor,
+    policy,
+    auditStore: runtime.audit,
+  });
+
+  try {
+    // 1. Noise filler skipped at Stage 1 with 0 LLM calls
+  const noise = await pipeline.ingest({
+    sourceType: "conversation",
+    sourceId: "msg:noise:1",
+    sourceRef: "msg:chat1:1",
+    chatId: "chat1",
+    text: "收到！+1",
+  });
+  assert.equal(noise.skippedReason, "noise");
+  assert.equal(acp.callCount, 0);
+
+  // 2. Passive conversation extracts 1 fact + 1 preference + 1 task
+  acp.replyText = [
+    "```json",
+    JSON.stringify({
+      memories: [
+        { kind: "fact", subject: "检索服务", content: "检索服务上线定在 12 月 10 日" },
+        { kind: "preference", content: "在外部群不要直接暴露内部代号" },
+      ],
+      tasks: [
+        { title: "周五前提交检索压测报告", detail: "群里提醒周五前同步压测数据", category: "ops" },
+      ],
+    }),
+    "```",
+  ].join("\n");
+
+  const res = await pipeline.ingest({
+    sourceType: "conversation",
+    sourceId: "msg:batch:100",
+    sourceRef: "msg:chat1:100",
+    chatId: "chat1",
+    text: "大家注意：检索服务上线定在 12 月 10 日；另外记得周五前提交检索压测报告；外部群别提内部代号",
+  });
+
+  // Fact auto-committed, while preference & task went to Inbox for Owner approval!
+  assert.equal(res.memoriesAdded.length, 1);
+  assert.equal(res.tasksCreated.length, 0);
+  assert.equal(res.inboxCreated.length, 2);
+
+  // Repeat identical sourceId -> zero-cost checkpoint skip (acp.callCount stays 1!)
+  const repeat = await pipeline.ingest({
+    sourceType: "conversation",
+    sourceId: "msg:batch:100",
+    sourceRef: "msg:chat1:100",
+    chatId: "chat1",
+    text: "大家注意：检索服务上线定在 12 月 10 日；另外记得周五前提交检索压测报告；外部群别提内部代号",
+  });
+  assert.equal(repeat.skippedReason, "unchanged");
+  assert.equal(acp.callCount, 1);
+
+  // Owner approves preference + approves task in Inbox -> automatically committed!
+  const ownerScope = buildAccessScope({ audience: "owner_dm", chatId: "chat1" });
+  const pending = inbox.list({ status: "pending" }, ownerScope);
+  assert.equal(pending.length, 2);
+  for (const item of pending) {
+    const action = String(item.payload.ingestionAction);
+    await inbox.resolve(item.id, {
+      chosenOptionId: action === "approve_memory" ? "approve_memory" : "approve_task",
+      respondedBy: "owner",
+    });
+  }
+
+  assert.equal(memories.list({ kind: "preference" }, ownerScope).length, 1);
+  assert.equal(tasks.list({}, ownerScope).length, 1);
+
+  // 3. Conflicting fact -> creates memory_conflict Inbox card -> use_new supersedes old!
+  acp.replyText = JSON.stringify({
+    memories: [{ kind: "fact", subject: "检索服务", content: "检索服务上线定在 12 月 20 日" }],
+  });
+  const conflictRes = await pipeline.ingest({
+    sourceType: "conversation",
+    sourceId: "msg:batch:101",
+    sourceRef: "msg:chat1:101",
+    chatId: "chat1",
+    text: "检索服务上线定在 12 月 20 日",
+  });
+  assert.equal(conflictRes.inboxCreated.length, 1);
+  const conflictInbox = inbox.get(conflictRes.inboxCreated[0]!, ownerScope);
+  assert.equal(conflictInbox?.kind, "memory_conflict");
+
+  await inbox.resolve(conflictInbox!.id, { chosenOptionId: "use_new", respondedBy: "owner" });
+  const activeFacts = memories.list({ kind: "fact", status: "active" }, ownerScope);
+  assert.equal(activeFacts.length, 1);
+  assert.match(activeFacts[0]!.content, /12 月 20 日/);
+  } finally {
+    await runtime.stop();
+  }
+});
+
+test("v0.7.1 Admin REST exposes POST /api/cognitive/command and POST /api/cognitive/ingest", async () => {
+  const acp = new CapturingMockAcpBackend();
+  const runtime = new SessionRuntime({ acp });
+  const db = runtime.store.getDatabase();
+  const wiki = new WikiStore(db);
+  const memories = new MemoryStore(db);
+  const tasks = new TaskStore(db);
+  const inbox = new InboxStore(db);
+  const ingestion = new IngestionPipeline({ db, wiki, memories, tasks, inbox });
+
+  const admin = new AdminHttpServer({
+    runtime,
+    extraRoutes: [createCognitiveAdminRoutes({ wiki, memories, tasks, inbox, ingestion })],
+  });
+
+  try {
+    await admin.start();
+    const base = admin.getBaseUrl();
+
+    const resp = await fetch(`${base}/api/cognitive/command`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "/remember --team 发布前必须跑通单测" }),
+    });
+    assert.equal(resp.status, 200);
+    const json = (await resp.json()) as { report: { memoriesAdded: string[] } };
+    assert.equal(json.report.memoriesAdded.length, 1);
+  } finally {
+    await admin.stop();
+    await runtime.stop();
+  }
+});

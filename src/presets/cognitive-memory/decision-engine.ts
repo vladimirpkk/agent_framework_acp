@@ -174,7 +174,28 @@ export class HeuristicDecisionEngine implements DecisionEngine {
       return { action: "APPEND", confidence: 0.65, fallbackUsed: false, latencyMs: Date.now() - t0, model: this.modelName };
     }
     if (best.ov >= 0.88 && !RETRACT_RE.test(candidateText) && !SUPERSEDE_RE.test(candidateText)) {
-      return { action: "NOOP", targetId: best.id, confidence: 0.75, fallbackUsed: false, latencyMs: Date.now() - t0, model: this.modelName };
+      const numsA = (candidateText.match(/\d+(?:\.\d+)?/g) ?? []).join(",");
+      const numsB = (
+        existing.find((e) => e.id === best!.id)?.content.match(/\d+(?:\.\d+)?/g) ?? []
+      ).join(",");
+      if (numsA === numsB) {
+        return {
+          action: "NOOP",
+          targetId: best.id,
+          confidence: 0.75,
+          fallbackUsed: false,
+          latencyMs: Date.now() - t0,
+          model: this.modelName,
+        };
+      }
+      return {
+        action: "CONFLICT",
+        targetId: best.id,
+        confidence: 0.72,
+        fallbackUsed: false,
+        latencyMs: Date.now() - t0,
+        model: this.modelName,
+      };
     }
     if (RETRACT_RE.test(candidateText)) {
       return { action: "RETRACT", targetId: best.id, confidence: 0.7, fallbackUsed: false, latencyMs: Date.now() - t0, model: this.modelName };

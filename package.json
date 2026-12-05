@@ -1,6 +1,6 @@
 {
   "name": "agent-framework-acp",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "private": true,
   "type": "module",
   "description": "Universal ACP Session Runtime Kernel with pluggable domain presets (including Chat / Personal Proxy)",
