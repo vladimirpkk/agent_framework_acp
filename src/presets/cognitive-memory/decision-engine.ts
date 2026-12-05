@@ -1,6 +1,6 @@
 import { tokenizeForFts } from "./text-index.js";
 
-// -------------------- Decision Engine Interfaces --------------------
+// -------------------- Pluggable Decision Engine Contract --------------------
 
 export interface RelevanceCandidate {
   id: string;
@@ -10,7 +10,6 @@ export interface RelevanceCandidate {
 
 export interface RelevanceCandidateScore {
   id: string;
-  /** Normalized score in [0, 1]. */
   score: number;
   label: "irrelevant" | "weak" | "relevant" | "exact";
   confidence: number;
@@ -41,14 +40,9 @@ export interface CoverageSelectResult {
 
 export type ReconciliationAction = "NOOP" | "APPEND" | "SUPERSEDE" | "CONFLICT" | "RETRACT";
 
-export interface ReconciliationTarget {
-  id: string;
-  statement: string;
-}
-
 export interface ReconciliationDecision {
   action: ReconciliationAction;
-  targetClaimId?: string;
+  targetId?: string;
   confidence: number;
   fallbackUsed: boolean;
   fallbackReason?: string;
@@ -56,16 +50,12 @@ export interface ReconciliationDecision {
   model: string;
 }
 
-export interface PlaybookCandidate {
-  id: string;
-  title: string;
-  triggerConditions: string[];
-  instructions: string;
-}
+export type TaskFeasibilityVerdict = "executable" | "need_info" | "prep_only" | "cannot_do";
 
-export interface PlaybookGateResult {
-  selectedIds: string[];
-  probabilities: Record<string, number>;
+export interface TaskFeasibilityResult {
+  verdict: TaskFeasibilityVerdict;
+  confidence: number;
+  reason?: string;
   fallbackUsed: boolean;
   fallbackReason?: string;
   latencyMs: number;
@@ -82,11 +72,6 @@ export interface TodoDetectResult {
   model: string;
 }
 
-/**
- * Pluggable high-precision semantic judgment interface.
- * Production implementation uses OpenAI `/v1/decisions` (`gpt-6-luna`, 0 output tokens);
- * deterministic fallback uses `HeuristicDecisionEngine`.
- */
 export interface DecisionEngine {
   readonly modelName: string;
   scoreRelevance(query: string, candidates: RelevanceCandidate[]): Promise<RelevanceScoreResult>;
@@ -97,29 +82,34 @@ export interface DecisionEngine {
   ): Promise<CoverageSelectResult>;
   classifyReconciliation(
     candidateText: string,
-    existingClaims: ReconciliationTarget[]
+    existing: Array<{ id: string; content: string }>
   ): Promise<ReconciliationDecision>;
-  gatePlaybook(message: string, playbooks: PlaybookCandidate[]): Promise<PlaybookGateResult>;
   detectTodo(message: string): Promise<TodoDetectResult>;
+  assessTaskFeasibility(args: {
+    title: string;
+    detail: string;
+    category: string;
+    availableCapabilities?: string[];
+  }): Promise<TaskFeasibilityResult>;
 }
 
-// -------------------- Deterministic Heuristic Fallback Engine --------------------
+// -------------------- Deterministic Heuristic Fallback --------------------
 
-const TODO_KEYWORDS_RE =
-  /(?:待办|提醒我|记得|跟进|截止|之前发|之前完成|明天给|周五前|下周|todo|follow[\s-]?up|deadline|remind me|by friday|action item)/i;
-const URGENT_RE = /(?:紧急|立刻|马上|今天必须|p0|asap|urgent|blocker)/i;
+const TODO_RE =
+  /(?:待办|提醒我|记得|跟进|截止|之前发|之前完成|明天给|周五前|下周|评审|帮忙看|todo|follow[\s-]?up|deadline|review)/i;
+const URGENT_RE = /(?:紧急|立刻|马上|今天必须|线上故障|p0|asap|urgent|blocker)/i;
 const HIGH_RE = /(?:重要|尽快|明天|本周|p1|high priority)/i;
-const RETRACT_RE = /(?:取消|作废|不再|撤销|改口|废除|cancel|retract|no longer)/i;
-const SUPERSEDE_RE = /(?:改成|改为|调整为|更新为|换成|延期到|推迟到|instead|changed to|moved to|updated to)/i;
+const RETRACT_RE = /(?:取消|作废|不再|撤销|废除|cancel|retract|no longer)/i;
+const SUPERSEDE_RE = /(?:改成|改为|调整为|更新为|换成|延期到|推迟到|changed to|moved to|updated to)/i;
+const HUMAN_ONLY_RE = /(?:绩效|薪资|审批签字|线下会议|跨团队拍板|hr|salary|promotion)/i;
+const NEED_INFO_RE = /(?:待补充|缺日志|没有复现|不确定需求|logid缺失|missing info)/i;
 
-function jaccardOverlap(a: string, b: string): number {
+function tokenOverlap(a: string, b: string): number {
   const ta = new Set(tokenizeForFts(a).split(/\s+/).filter(Boolean));
   const tb = new Set(tokenizeForFts(b).split(/\s+/).filter(Boolean));
   if (ta.size === 0 || tb.size === 0) return 0;
   let inter = 0;
-  for (const t of ta) {
-    if (tb.has(t)) inter += 1;
-  }
+  for (const t of ta) if (tb.has(t)) inter += 1;
   return inter / Math.max(1, Math.min(ta.size, tb.size));
 }
 
@@ -132,28 +122,12 @@ export class HeuristicDecisionEngine implements DecisionEngine {
   ): Promise<RelevanceScoreResult> {
     const t0 = Date.now();
     const scores: RelevanceCandidateScore[] = candidates.map((c) => {
-      const overlap = jaccardOverlap(query, `${c.text} ${c.meta ?? ""}`);
+      const ov = tokenOverlap(query, `${c.text} ${c.meta ?? ""}`);
       const label: RelevanceCandidateScore["label"] =
-        overlap >= 0.65
-          ? "exact"
-          : overlap >= 0.35
-            ? "relevant"
-            : overlap >= 0.12
-              ? "weak"
-              : "irrelevant";
-      return {
-        id: c.id,
-        score: Number(overlap.toFixed(4)),
-        label,
-        confidence: 0.6,
-      };
+        ov >= 0.65 ? "exact" : ov >= 0.35 ? "relevant" : ov >= 0.12 ? "weak" : "irrelevant";
+      return { id: c.id, score: Number(ov.toFixed(4)), label, confidence: 0.6 };
     });
-    return {
-      scores,
-      fallbackUsed: false,
-      latencyMs: Date.now() - t0,
-      model: this.modelName,
-    };
+    return { scores, fallbackUsed: false, latencyMs: Date.now() - t0, model: this.modelName };
   }
 
   async selectCoverage(
@@ -162,11 +136,12 @@ export class HeuristicDecisionEngine implements DecisionEngine {
     maxSelect: number
   ): Promise<CoverageSelectResult> {
     const t0 = Date.now();
-    const scored = items.map((it) => ({
-      id: it.id,
-      prob: Math.min(0.95, Math.max(0.05, jaccardOverlap(query, `${it.heading} ${it.preview}`))),
-    }));
-    scored.sort((a, b) => b.prob - a.prob);
+    const scored = items
+      .map((it) => ({
+        id: it.id,
+        prob: Math.min(0.95, Math.max(0.05, tokenOverlap(query, `${it.heading} ${it.preview}`))),
+      }))
+      .sort((a, b) => b.prob - a.prob);
     const probabilities: Record<string, number> = {};
     for (const s of scored) probabilities[s.id] = Number(s.prob.toFixed(4));
     const selectedIds = scored
@@ -184,91 +159,33 @@ export class HeuristicDecisionEngine implements DecisionEngine {
 
   async classifyReconciliation(
     candidateText: string,
-    existingClaims: ReconciliationTarget[]
+    existing: Array<{ id: string; content: string }>
   ): Promise<ReconciliationDecision> {
     const t0 = Date.now();
-    if (existingClaims.length === 0) {
-      return {
-        action: "APPEND",
-        confidence: 0.8,
-        fallbackUsed: false,
-        latencyMs: Date.now() - t0,
-        model: this.modelName,
-      };
+    if (existing.length === 0) {
+      return { action: "APPEND", confidence: 0.8, fallbackUsed: false, latencyMs: 0, model: this.modelName };
     }
-
-    let best: { id: string; overlap: number } | null = null;
-    for (const ex of existingClaims) {
-      const ov = jaccardOverlap(candidateText, ex.statement);
-      if (!best || ov > best.overlap) {
-        best = { id: ex.id, overlap: ov };
-      }
+    let best: { id: string; ov: number } | null = null;
+    for (const ex of existing) {
+      const ov = tokenOverlap(candidateText, ex.content);
+      if (!best || ov > best.ov) best = { id: ex.id, ov };
     }
-
-    if (!best || best.overlap < 0.2) {
-      return {
-        action: "APPEND",
-        confidence: 0.65,
-        fallbackUsed: false,
-        latencyMs: Date.now() - t0,
-        model: this.modelName,
-      };
+    if (!best || best.ov < 0.2) {
+      return { action: "APPEND", confidence: 0.65, fallbackUsed: false, latencyMs: Date.now() - t0, model: this.modelName };
     }
-    if (best.overlap >= 0.88 && !RETRACT_RE.test(candidateText) && !SUPERSEDE_RE.test(candidateText)) {
-      return {
-        action: "NOOP",
-        targetClaimId: best.id,
-        confidence: 0.75,
-        fallbackUsed: false,
-        latencyMs: Date.now() - t0,
-        model: this.modelName,
-      };
+    if (best.ov >= 0.88 && !RETRACT_RE.test(candidateText) && !SUPERSEDE_RE.test(candidateText)) {
+      return { action: "NOOP", targetId: best.id, confidence: 0.75, fallbackUsed: false, latencyMs: Date.now() - t0, model: this.modelName };
     }
     if (RETRACT_RE.test(candidateText)) {
-      return {
-        action: "RETRACT",
-        targetClaimId: best.id,
-        confidence: 0.7,
-        fallbackUsed: false,
-        latencyMs: Date.now() - t0,
-        model: this.modelName,
-      };
+      return { action: "RETRACT", targetId: best.id, confidence: 0.7, fallbackUsed: false, latencyMs: Date.now() - t0, model: this.modelName };
     }
     if (SUPERSEDE_RE.test(candidateText)) {
-      return {
-        action: "SUPERSEDE",
-        targetClaimId: best.id,
-        confidence: 0.7,
-        fallbackUsed: false,
-        latencyMs: Date.now() - t0,
-        model: this.modelName,
-      };
+      return { action: "SUPERSEDE", targetId: best.id, confidence: 0.7, fallbackUsed: false, latencyMs: Date.now() - t0, model: this.modelName };
     }
     return {
-      action: best.overlap >= 0.5 ? "CONFLICT" : "APPEND",
-      targetClaimId: best.overlap >= 0.5 ? best.id : undefined,
+      action: best.ov >= 0.5 ? "CONFLICT" : "APPEND",
+      targetId: best.ov >= 0.5 ? best.id : undefined,
       confidence: 0.55,
-      fallbackUsed: false,
-      latencyMs: Date.now() - t0,
-      model: this.modelName,
-    };
-  }
-
-  async gatePlaybook(message: string, playbooks: PlaybookCandidate[]): Promise<PlaybookGateResult> {
-    const t0 = Date.now();
-    const probabilities: Record<string, number> = {};
-    const selectedIds: string[] = [];
-    for (const pb of playbooks) {
-      const condText = `${pb.title} ${pb.triggerConditions.join(" ")} ${pb.instructions}`;
-      const prob = jaccardOverlap(message, condText);
-      probabilities[pb.id] = Number(prob.toFixed(4));
-      if (prob >= 0.12 || pb.triggerConditions.length === 0) {
-        selectedIds.push(pb.id);
-      }
-    }
-    return {
-      selectedIds,
-      probabilities,
       fallbackUsed: false,
       latencyMs: Date.now() - t0,
       model: this.modelName,
@@ -277,16 +194,48 @@ export class HeuristicDecisionEngine implements DecisionEngine {
 
   async detectTodo(message: string): Promise<TodoDetectResult> {
     const t0 = Date.now();
-    const matched = TODO_KEYWORDS_RE.test(message);
-    const priority: TodoDetectResult["priority"] = URGENT_RE.test(message)
-      ? "p0"
-      : HIGH_RE.test(message)
-        ? "p1"
-        : "p2";
+    const matched = TODO_RE.test(message);
+    const priority = URGENT_RE.test(message) ? "p0" : HIGH_RE.test(message) ? "p1" : "p2";
     return {
       isTodo: matched,
       probability: matched ? 0.78 : 0.12,
       priority,
+      fallbackUsed: false,
+      latencyMs: Date.now() - t0,
+      model: this.modelName,
+    };
+  }
+
+  async assessTaskFeasibility(args: {
+    title: string;
+    detail: string;
+    category: string;
+  }): Promise<TaskFeasibilityResult> {
+    const t0 = Date.now();
+    const text = `${args.title} ${args.detail}`;
+    if (HUMAN_ONLY_RE.test(text)) {
+      return {
+        verdict: "cannot_do",
+        confidence: 0.85,
+        reason: "matched_human_only_heuristic",
+        fallbackUsed: false,
+        latencyMs: Date.now() - t0,
+        model: this.modelName,
+      };
+    }
+    if (NEED_INFO_RE.test(text)) {
+      return {
+        verdict: "need_info",
+        confidence: 0.75,
+        reason: "matched_need_info_heuristic",
+        fallbackUsed: false,
+        latencyMs: Date.now() - t0,
+        model: this.modelName,
+      };
+    }
+    return {
+      verdict: "executable",
+      confidence: 0.65,
       fallbackUsed: false,
       latencyMs: Date.now() - t0,
       model: this.modelName,
@@ -298,15 +247,10 @@ export class HeuristicDecisionEngine implements DecisionEngine {
 
 export interface OpenAIDecisionsEngineOptions {
   apiKey: string;
-  /** Defaults to `"gpt-6-luna"` (verified live on OpenAI `/v1/decisions`). */
   model?: string;
-  /** Defaults to `"https://api.openai.com/v1/decisions"`. */
   endpoint?: string;
-  /** Hard per-request timeout in milliseconds (defaults to `3000`). */
   timeoutMs?: number;
-  /** Fallback engine invoked automatically on timeout / 429 / network / schema error. */
   fallback?: DecisionEngine;
-  /** Optional custom fetch implementation for unit testing. */
   fetchFn?: typeof fetch;
 }
 
@@ -320,16 +264,10 @@ interface DecisionsApiAnswer {
   probabilities?: Array<{ value?: string | number; label?: string; probability: number }>;
 }
 
-interface DecisionsApiResponse {
-  id?: string;
-  model?: string;
-  answers?: DecisionsApiAnswer[];
-}
-
 const RELEVANCE_LEVELS = [
-  { label: "irrelevant", description: "Completely unrelated or unhelpful for the query." },
-  { label: "weak", description: "Only tangentially related; does not directly answer the query." },
-  { label: "relevant", description: "Useful supporting context or partial answer to the query." },
+  { label: "irrelevant", description: "Unrelated or unhelpful for the query." },
+  { label: "weak", description: "Tangentially related; does not directly answer." },
+  { label: "relevant", description: "Useful supporting context or partial answer." },
   { label: "exact", description: "Directly and authoritatively answers the query." },
 ] as const;
 
@@ -360,7 +298,7 @@ export class OpenAIDecisionsEngine implements DecisionEngine {
     const t0 = Date.now();
     try {
       const capped = candidates.slice(0, 16);
-      const inputLines = [
+      const input = [
         `Query: ${query}`,
         "",
         "Candidates:",
@@ -376,40 +314,30 @@ export class OpenAIDecisionsEngine implements DecisionEngine {
         levels: RELEVANCE_LEVELS,
       }));
 
-      const res = await this.callDecisionsApi(inputLines, questions);
+      const res = await this.callApi(input, questions);
       const byName = new Map((res.answers ?? []).map((a) => [a.name, a]));
 
       const scores: RelevanceCandidateScore[] = capped.map((c, i) => {
         const ans = byName.get(`rel_${i}`);
-        if (!ans) {
-          return { id: c.id, score: 0, label: "irrelevant", confidence: 0 };
-        }
-        // Compute smooth probability-weighted expected score in [0, 1]
+        if (!ans) return { id: c.id, score: 0, label: "irrelevant", confidence: 0 };
         let expected = (ans.score ?? 0) / 3;
         if (Array.isArray(ans.probabilities) && ans.probabilities.length > 0) {
-          let sum = 0;
-          for (const p of ans.probabilities) {
-            const val = typeof p.value === "number" ? p.value : 0;
-            sum += val * p.probability;
-          }
-          expected = sum / 3;
+          expected =
+            ans.probabilities.reduce(
+              (acc, p) => acc + (typeof p.value === "number" ? p.value : 0) * p.probability,
+              0
+            ) / 3;
         }
         const levelIdx = Math.max(0, Math.min(3, Math.round(ans.score ?? expected * 3)));
-        const label = RELEVANCE_LEVELS[levelIdx]!.label;
         return {
           id: c.id,
           score: Number(Math.max(0, Math.min(1, expected)).toFixed(4)),
-          label,
+          label: RELEVANCE_LEVELS[levelIdx]!.label,
           confidence: Number((ans.confidence ?? 0.7).toFixed(4)),
         };
       });
 
-      return {
-        scores,
-        fallbackUsed: false,
-        latencyMs: Date.now() - t0,
-        model: res.model ?? this.modelName,
-      };
+      return { scores, fallbackUsed: false, latencyMs: Date.now() - t0, model: res.model ?? this.modelName };
     } catch (err) {
       const fb = await this.fallback.scoreRelevance(query, candidates);
       return {
@@ -427,13 +355,7 @@ export class OpenAIDecisionsEngine implements DecisionEngine {
     maxSelect: number
   ): Promise<CoverageSelectResult> {
     if (items.length === 0) {
-      return {
-        selectedIds: [],
-        probabilities: {},
-        fallbackUsed: false,
-        latencyMs: 0,
-        model: this.modelName,
-      };
+      return { selectedIds: [], probabilities: {}, fallbackUsed: false, latencyMs: 0, model: this.modelName };
     }
     const t0 = Date.now();
     try {
@@ -448,10 +370,10 @@ export class OpenAIDecisionsEngine implements DecisionEngine {
       const questions = capped.map((_it, i) => ({
         name: `cov_${i}`,
         type: "predicate",
-        instructions: `Should section [S${i}] be opened to accurately answer the Question?`,
+        instructions: `Should section [S${i}] be read to answer the Question?`,
       }));
 
-      const res = await this.callDecisionsApi(input, questions);
+      const res = await this.callApi(input, questions);
       const byName = new Map((res.answers ?? []).map((a) => [a.name, a]));
       const probabilities: Record<string, number> = {};
       const ranked: Array<{ id: string; prob: number }> = [];
@@ -462,20 +384,13 @@ export class OpenAIDecisionsEngine implements DecisionEngine {
         probabilities[it.id] = prob;
         ranked.push({ id: it.id, prob });
       }
-
       ranked.sort((a, b) => b.prob - a.prob);
       const selectedIds = ranked
         .filter((r) => r.prob >= 0.45)
         .slice(0, Math.max(1, maxSelect))
         .map((r) => r.id);
 
-      return {
-        selectedIds,
-        probabilities,
-        fallbackUsed: false,
-        latencyMs: Date.now() - t0,
-        model: res.model ?? this.modelName,
-      };
+      return { selectedIds, probabilities, fallbackUsed: false, latencyMs: Date.now() - t0, model: res.model ?? this.modelName };
     } catch (err) {
       const fb = await this.fallback.selectCoverage(query, items, maxSelect);
       return {
@@ -489,70 +404,48 @@ export class OpenAIDecisionsEngine implements DecisionEngine {
 
   async classifyReconciliation(
     candidateText: string,
-    existingClaims: ReconciliationTarget[]
+    existing: Array<{ id: string; content: string }>
   ): Promise<ReconciliationDecision> {
-    if (existingClaims.length === 0) {
-      return {
-        action: "APPEND",
-        confidence: 1,
-        fallbackUsed: false,
-        latencyMs: 0,
-        model: this.modelName,
-      };
+    if (existing.length === 0) {
+      return { action: "APPEND", confidence: 1, fallbackUsed: false, latencyMs: 0, model: this.modelName };
     }
     const t0 = Date.now();
     try {
-      const capped = existingClaims.slice(0, 8);
+      const capped = existing.slice(0, 8);
       const input = [
-        `New Candidate Statement:\n${candidateText}`,
+        `New Statement:\n${candidateText}`,
         "",
-        "Existing Active Claims:",
-        ...capped.map((ex, i) => `[E${i}] (id=${ex.id}) ${ex.statement}`),
+        "Existing Active Memories:",
+        ...capped.map((ex, i) => `[E${i}] (id=${ex.id}) ${ex.content}`),
       ].join("\n");
 
-      const questions: Array<Record<string, unknown>> = [
+      const questions = [
         {
           name: "action",
           type: "choice",
-          instructions:
-            "Classify how the New Candidate Statement relates to the Existing Active Claims.",
+          instructions: "Classify how the New Statement relates to the Existing Active Memories.",
           choices: [
-            { value: "NOOP", description: "Already fully covered by an existing claim; duplicate." },
-            { value: "APPEND", description: "New independent fact that does not replace existing claims." },
-            {
-              value: "SUPERSEDE",
-              description: "Clearly updates or replaces an older existing decision/schedule/status.",
-            },
-            {
-              value: "CONFLICT",
-              description: "Directly contradicts an existing claim without clear authority to replace.",
-            },
-            {
-              value: "RETRACT",
-              description: "Explicitly cancels, revokes, or negates an existing claim.",
-            },
+            { value: "NOOP", description: "Already covered; duplicate." },
+            { value: "APPEND", description: "New independent fact." },
+            { value: "SUPERSEDE", description: "Updates or replaces an older decision/schedule." },
+            { value: "CONFLICT", description: "Contradicts an existing memory without clear authority." },
+            { value: "RETRACT", description: "Explicitly cancels or revokes an existing memory." },
           ],
         },
         {
           name: "target_idx",
           type: "choice",
-          instructions: "Which existing claim is most affected (or NONE if APPEND)?",
+          instructions: "Which existing memory is most affected (or NONE)?",
           choices: [
-            { value: "NONE", description: "No existing claim is replaced or contradicted." },
-            ...capped.map((_ex, i) => ({
-              value: `E${i}`,
-              description: `Existing claim [E${i}]`,
-            })),
+            { value: "NONE", description: "No existing memory affected." },
+            ...capped.map((_ex, i) => ({ value: `E${i}`, description: `Existing [E${i}]` })),
           ],
         },
       ];
 
-      const res = await this.callDecisionsApi(input, questions);
+      const res = await this.callApi(input, questions);
       const byName = new Map((res.answers ?? []).map((a) => [a.name, a]));
-      const actionAns = byName.get("action");
-      const targetAns = byName.get("target_idx");
-
-      const rawAction = String(actionAns?.choice ?? "APPEND");
+      const rawAction = String(byName.get("action")?.choice ?? "APPEND");
       const action: ReconciliationAction =
         rawAction === "NOOP" ||
         rawAction === "APPEND" ||
@@ -562,86 +455,23 @@ export class OpenAIDecisionsEngine implements DecisionEngine {
           ? rawAction
           : "APPEND";
 
-      let targetClaimId: string | undefined;
-      const rawTarget = String(targetAns?.choice ?? "NONE");
+      let targetId: string | undefined;
+      const rawTarget = String(byName.get("target_idx")?.choice ?? "NONE");
       if (rawTarget.startsWith("E")) {
         const idx = Number.parseInt(rawTarget.slice(1), 10);
-        if (Number.isFinite(idx) && capped[idx]) {
-          targetClaimId = capped[idx]!.id;
-        }
+        if (Number.isFinite(idx) && capped[idx]) targetId = capped[idx]!.id;
       }
 
       return {
         action,
-        targetClaimId,
-        confidence: Number((actionAns?.confidence ?? 0.7).toFixed(4)),
+        targetId,
+        confidence: Number((byName.get("action")?.confidence ?? 0.7).toFixed(4)),
         fallbackUsed: false,
         latencyMs: Date.now() - t0,
         model: res.model ?? this.modelName,
       };
     } catch (err) {
-      const fb = await this.fallback.classifyReconciliation(candidateText, existingClaims);
-      return {
-        ...fb,
-        fallbackUsed: true,
-        fallbackReason: err instanceof Error ? err.message : String(err),
-        latencyMs: Date.now() - t0,
-      };
-    }
-  }
-
-  async gatePlaybook(message: string, playbooks: PlaybookCandidate[]): Promise<PlaybookGateResult> {
-    if (playbooks.length === 0) {
-      return {
-        selectedIds: [],
-        probabilities: {},
-        fallbackUsed: false,
-        latencyMs: 0,
-        model: this.modelName,
-      };
-    }
-    const t0 = Date.now();
-    try {
-      const capped = playbooks.slice(0, 12);
-      const input = [
-        `Incoming Message / Situation:\n${message}`,
-        "",
-        "Candidate Playbooks:",
-        ...capped.map(
-          (pb, i) =>
-            `[P${i}] ${pb.title} | triggers: ${pb.triggerConditions.join(", ") || "always"} | rule: ${pb.instructions.slice(0, 200)}`
-        ),
-      ].join("\n");
-
-      const questions = capped.map((_pb, i) => ({
-        name: `pb_${i}`,
-        type: "predicate",
-        instructions: `Does playbook [P${i}] apply to the Incoming Message / Situation?`,
-      }));
-
-      const res = await this.callDecisionsApi(input, questions);
-      const byName = new Map((res.answers ?? []).map((a) => [a.name, a]));
-      const probabilities: Record<string, number> = {};
-      const selectedIds: string[] = [];
-
-      for (let i = 0; i < capped.length; i++) {
-        const pb = capped[i]!;
-        const prob = Number((byName.get(`pb_${i}`)?.probability ?? 0).toFixed(4));
-        probabilities[pb.id] = prob;
-        if (prob >= 0.5) {
-          selectedIds.push(pb.id);
-        }
-      }
-
-      return {
-        selectedIds,
-        probabilities,
-        fallbackUsed: false,
-        latencyMs: Date.now() - t0,
-        model: res.model ?? this.modelName,
-      };
-    } catch (err) {
-      const fb = await this.fallback.gatePlaybook(message, playbooks);
+      const fb = await this.fallback.classifyReconciliation(candidateText, existing);
       return {
         ...fb,
         fallbackUsed: true,
@@ -658,33 +488,28 @@ export class OpenAIDecisionsEngine implements DecisionEngine {
         {
           name: "is_todo",
           type: "predicate",
-          instructions:
-            "Does this message contain an actionable commitment, task, follow-up, or explicit reminder for someone?",
+          instructions: "Does this message express an actionable work request, issue, or commitment?",
         },
         {
           name: "priority",
           type: "choice",
-          instructions: "If this is a task/commitment, what is its urgency priority?",
+          instructions: "If actionable, what is the urgency priority?",
           choices: [
-            { value: "p0", description: "Immediate blocker or urgent today." },
-            { value: "p1", description: "Important near-term deliverable (tomorrow / this week)." },
-            { value: "p2", description: "Standard routine follow-up." },
+            { value: "p0", description: "Immediate blocker / urgent incident." },
+            { value: "p1", description: "Important near-term deliverable." },
+            { value: "p2", description: "Standard work item." },
             { value: "p3", description: "Low priority / nice-to-have." },
           ],
         },
       ];
-
-      const res = await this.callDecisionsApi(message, questions);
+      const res = await this.callApi(message, questions);
       const byName = new Map((res.answers ?? []).map((a) => [a.name, a]));
       const prob = Number((byName.get("is_todo")?.probability ?? 0).toFixed(4));
-      const rawPri = String(byName.get("priority")?.choice ?? "p2");
-      const priority: TodoDetectResult["priority"] =
-        rawPri === "p0" || rawPri === "p1" || rawPri === "p2" || rawPri === "p3" ? rawPri : "p2";
-
+      const pri = String(byName.get("priority")?.choice ?? "p2");
       return {
         isTodo: prob >= 0.5,
         probability: prob,
-        priority,
+        priority: pri === "p0" || pri === "p1" || pri === "p2" || pri === "p3" ? pri : "p2",
         fallbackUsed: false,
         latencyMs: Date.now() - t0,
         model: res.model ?? this.modelName,
@@ -700,10 +525,64 @@ export class OpenAIDecisionsEngine implements DecisionEngine {
     }
   }
 
-  private async callDecisionsApi(
+  async assessTaskFeasibility(args: {
+    title: string;
+    detail: string;
+    category: string;
+    availableCapabilities?: string[];
+  }): Promise<TaskFeasibilityResult> {
+    const t0 = Date.now();
+    try {
+      const input = [
+        `Task Title: ${args.title}`,
+        `Category: ${args.category}`,
+        `Detail: ${args.detail || "(none)"}`,
+        `Agent Capabilities: ${(args.availableCapabilities ?? ["code_investigation", "bugfix_mr", "doc_review_draft"]).join(", ")}`,
+      ].join("\n");
+
+      const questions = [
+        {
+          name: "verdict",
+          type: "choice",
+          instructions: "Can an autonomous agent execute this task safely with the listed capabilities?",
+          choices: [
+            { value: "executable", description: "Agent has clear context and can execute end-to-end safely." },
+            { value: "need_info", description: "Missing key inputs (e.g. LogID, repro steps, doc link)." },
+            { value: "prep_only", description: "Agent should research/draft findings first, then hand off to human." },
+            { value: "cannot_do", description: "Requires human judgment, authority, or unavailable access." },
+          ],
+        },
+      ];
+      const res = await this.callApi(input, questions);
+      const ans = (res.answers ?? []).find((a) => a.name === "verdict");
+      const raw = String(ans?.choice ?? "prep_only");
+      const verdict: TaskFeasibilityVerdict =
+        raw === "executable" || raw === "need_info" || raw === "prep_only" || raw === "cannot_do"
+          ? raw
+          : "prep_only";
+
+      return {
+        verdict,
+        confidence: Number((ans?.confidence ?? 0.7).toFixed(4)),
+        fallbackUsed: false,
+        latencyMs: Date.now() - t0,
+        model: res.model ?? this.modelName,
+      };
+    } catch (err) {
+      const fb = await this.fallback.assessTaskFeasibility(args);
+      return {
+        ...fb,
+        fallbackUsed: true,
+        fallbackReason: err instanceof Error ? err.message : String(err),
+        latencyMs: Date.now() - t0,
+      };
+    }
+  }
+
+  private async callApi(
     input: string,
     questions: Array<Record<string, unknown>>
-  ): Promise<DecisionsApiResponse> {
+  ): Promise<{ id?: string; model?: string; answers?: DecisionsApiAnswer[] }> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
@@ -713,89 +592,18 @@ export class OpenAIDecisionsEngine implements DecisionEngine {
           "content-type": "application/json",
           authorization: `Bearer ${this.apiKey}`,
         },
-        body: JSON.stringify({
-          model: this.modelName,
-          input,
-          questions,
-        }),
+        body: JSON.stringify({ model: this.modelName, input, questions }),
         signal: controller.signal,
       });
-
       if (!resp.ok) {
         const bodyText = await resp.text().catch(() => "");
         throw new Error(`decisions_api_http_${resp.status}: ${bodyText.slice(0, 200)}`);
       }
-      const data = (await resp.json()) as DecisionsApiResponse;
+      const data = (await resp.json()) as { id?: string; model?: string; answers?: DecisionsApiAnswer[] };
       if (!data || !Array.isArray(data.answers)) {
         throw new Error("decisions_api_invalid_response");
       }
       return data;
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-}
-
-// -------------------- Pluggable Embedding Provider --------------------
-
-export interface EmbeddingProvider {
-  readonly modelName: string;
-  embed(texts: string[]): Promise<number[][]>;
-}
-
-export interface OpenAIEmbeddingProviderOptions {
-  apiKey: string;
-  model?: string;
-  endpoint?: string;
-  timeoutMs?: number;
-  fetchFn?: typeof fetch;
-}
-
-export class OpenAIEmbeddingProvider implements EmbeddingProvider {
-  readonly modelName: string;
-  private readonly apiKey: string;
-  private readonly endpoint: string;
-  private readonly timeoutMs: number;
-  private readonly fetchFn: typeof fetch;
-
-  constructor(opts: OpenAIEmbeddingProviderOptions) {
-    this.apiKey = opts.apiKey;
-    this.modelName = opts.model ?? "text-embedding-3-small";
-    this.endpoint = opts.endpoint ?? "https://api.openai.com/v1/embeddings";
-    this.timeoutMs = opts.timeoutMs ?? 5000;
-    this.fetchFn = opts.fetchFn ?? fetch;
-  }
-
-  async embed(texts: string[]): Promise<number[][]> {
-    if (texts.length === 0) return [];
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-    try {
-      const resp = await this.fetchFn(this.endpoint, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          authorization: `Bearer ${this.apiKey}`,
-        },
-        body: JSON.stringify({
-          model: this.modelName,
-          input: texts,
-        }),
-        signal: controller.signal,
-      });
-
-      if (!resp.ok) {
-        const errText = await resp.text().catch(() => "");
-        throw new Error(`embeddings_api_http_${resp.status}: ${errText.slice(0, 200)}`);
-      }
-      const json = (await resp.json()) as {
-        data?: Array<{ index: number; embedding: number[] }>;
-      };
-      if (!json || !Array.isArray(json.data)) {
-        throw new Error("embeddings_api_invalid_response");
-      }
-      const ordered = [...json.data].sort((a, b) => a.index - b.index);
-      return ordered.map((d) => d.embedding);
     } finally {
       clearTimeout(timer);
     }

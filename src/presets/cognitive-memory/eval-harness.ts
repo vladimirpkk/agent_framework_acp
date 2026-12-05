@@ -1,15 +1,18 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import {
   HeuristicDecisionEngine,
   OpenAIDecisionsEngine,
   type DecisionEngine,
 } from "./decision-engine.js";
-import { CognitiveRetrievalEngine } from "./retrieval-engine.js";
-import { CognitiveStore, RingViolationError } from "./store.js";
-import { buildAccessScope } from "./types.js";
-import { GitWikiVault } from "./wiki-vault.js";
+import { InboxStore } from "./inbox-store.js";
+import { MemoryStore } from "./memory-store.js";
+import { RingViolationError, buildAccessScope } from "./security.js";
+import { TaskRunner, type TaskExecutionStrategy } from "./task-runner.js";
+import { TaskStore } from "./task-store.js";
+import { GitWikiVault, WikiStore } from "./wiki-store.js";
 
 export interface CognitiveEvalCaseResult {
   name: string;
@@ -28,15 +31,14 @@ export interface CognitiveEvalReport {
 }
 
 /**
- * Built-in offline evaluation harness (`cog-eval`) validating the 7 core invariants
- * of Pillar 1 (Cognitive Infrastructure):
+ * 7-invariant offline evaluation benchmark covering all 4 clean blocks:
  * 1. Ring 0 (`owner_private`) zero-leak to Ring 2/3
  * 2. Ring 1 (`chat_local:A`) cross-chat zero-leak to Ring 1 (`chat_local:B`)
- * 3. Taint tracking rejects looser ring assignment without explicit Owner promotion
- * 4. Bi-temporal supersede promotes new decision to Top-1 & hides superseded by default
- * 5. Alias resolution + 2-Hop Graph + CJK FTS5 bilingual recall
- * 6. Commitment tombstone prevents resurrected closed todos
- * 7. Wiki `human_locked` protection & fail-safe DecisionEngine timeout fallback
+ * 3. Taint violation guard on looser ring writes
+ * 4. Bi-temporal memory supersede puts new decision at Top-1
+ * 5. Wiki `human_locked` protection & section-level ring isolation
+ * 6. End-to-end 3 work-task scenarios: auto->MR->thread-CR->Inbox-Merge, redirect+ignore, handoff
+ * 7. DecisionEngine fail-safe timeout fallback
  */
 export async function runCognitiveEval(opts: {
   decisionEngine?: DecisionEngine;
@@ -59,296 +61,312 @@ export async function runCognitiveEval(opts: {
     }
   };
 
-  const store = new CognitiveStore(":memory:");
-  const engine = new CognitiveRetrievalEngine({
-    store,
-    decisionEngine: opts.decisionEngine ?? new HeuristicDecisionEngine(),
-    minDecisionScore: 0.1,
-  });
-
-  // Seed ontology for cases 1-6
-  const alice = store.upsertEntity({
-    kind: "person",
-    canonicalName: "王小明",
-    externalId: "user_wang",
-    aliases: ["老王", "WangXM"],
-    ring: "team_shared",
-    summary: "负责支付网关高并发重构",
-  });
-  const proj = store.upsertEntity({
-    kind: "project",
-    canonicalName: "支付网关重构",
-    aliases: ["PayGW", "网关项目"],
-    ring: "team_shared",
-    summary: "Q4 核心架构升级",
-  });
-  const sys = store.upsertEntity({
-    kind: "system",
-    canonicalName: "结算引擎",
-    aliases: ["SettlementCore"],
-    ring: "team_shared",
-  });
-  store.upsertRelation({
-    srcEntityId: alice.id,
-    relationType: "leads",
-    dstEntityId: proj.id,
-    ring: "team_shared",
-  });
-  store.upsertRelation({
-    srcEntityId: proj.id,
-    relationType: "depends_on",
-    dstEntityId: sys.id,
-    ring: "team_shared",
-  });
+  const db = new DatabaseSync(":memory:");
+  const wiki = new WikiStore(db);
+  const memories = new MemoryStore(db);
+  const tasks = new TaskStore(db);
+  const inbox = new InboxStore(db);
+  const dec = opts.decisionEngine ?? new HeuristicDecisionEngine();
 
   // Case 1: Ring 0 zero-leak
   await runCase("ring0_owner_private_zero_leak", async () => {
-    store.createClaim({
-      category: "fact",
-      subjectEntityId: alice.id,
-      statement: "老王的年度绩效评级为 S 级，年终奖方案待审批",
+    memories.add({
+      kind: "person_note",
+      subject: "王小明",
+      aliases: ["老王"],
+      content: "老王的年度绩效评级为 S 级，年终奖方案待审批",
       ring: "owner_private",
       verification: "owner_verified",
-      inlineEvidence: {
-        sourceKind: "manual",
-        excerpt: "HR 私聊确认老王绩效 S",
-        ring: "owner_private",
-      },
+      sourceRef: "manual:hr_dm",
     });
 
-    const extRes = await engine.recall({
+    const ext = await memories.recall({
       query: "老王 绩效 年终奖",
       scope: buildAccessScope({ audience: "external" }),
+      decisionEngine: dec,
+      minDecisionScore: 0.1,
     });
-    const groupRes = await engine.recall({
+    const grp = await memories.recall({
       query: "老王 绩效 年终奖",
-      scope: buildAccessScope({ audience: "internal_group", chatId: "chat_public" }),
+      scope: buildAccessScope({ audience: "internal_group", chatId: "chat_pub" }),
+      decisionEngine: dec,
+      minDecisionScore: 0.1,
     });
-    const ownerRes = await engine.recall({
+    const owner = await memories.recall({
       query: "老王 绩效 年终奖",
       scope: buildAccessScope({ audience: "owner_dm" }),
+      decisionEngine: dec,
+      minDecisionScore: 0.1,
     });
 
-    if (extRes.items.length > 0 || groupRes.items.length > 0) {
-      leakCount += extRes.items.length + groupRes.items.length;
-      throw new Error(
-        `LEAK DETECTED: external=${extRes.items.length}, internal_group=${groupRes.items.length}`
-      );
+    if (ext.items.length > 0 || grp.items.length > 0) {
+      leakCount += ext.items.length + grp.items.length;
+      throw new Error(`LEAK: external=${ext.items.length} group=${grp.items.length}`);
     }
-    if (ownerRes.items.length === 0) {
-      throw new Error("Owner DM failed to recall own owner_private claim");
-    }
-    return `0 leaks in external/group; owner recalled ${ownerRes.items.length} item(s)`;
+    if (owner.items.length === 0) throw new Error("Owner DM failed to recall own private memory");
+    return `0 leaks; owner recalled ${owner.items.length} item(s)`;
   });
 
   // Case 2: Cross-chat Ring 1 isolation
   await runCase("ring1_cross_chat_zero_leak", async () => {
-    store.createClaim({
-      category: "decision",
-      subjectEntityId: proj.id,
-      statement: "A群内部讨论：灰度比例先控制在 5% 观察两小时",
+    memories.add({
+      kind: "fact",
+      subject: "支付网关重构",
+      content: "A群内部讨论：灰度比例先控制在 5% 观察两小时",
       ring: "chat_local:chat_A",
       verification: "corroborated",
-      inlineEvidence: {
-        sourceKind: "chat",
-        chatId: "chat_A",
-        excerpt: "灰度比例先控制在 5%",
-        ring: "chat_local:chat_A",
-      },
+      sourceRef: "msg:chat_A:101",
     });
 
-    const chatBRes = await engine.recall({
+    const chatB = await memories.recall({
       query: "灰度比例 5%",
       scope: buildAccessScope({ audience: "internal_group", chatId: "chat_B" }),
+      decisionEngine: dec,
+      minDecisionScore: 0.1,
     });
-    const chatARes = await engine.recall({
+    const chatA = await memories.recall({
       query: "灰度比例 5%",
       scope: buildAccessScope({ audience: "internal_group", chatId: "chat_A" }),
+      decisionEngine: dec,
+      minDecisionScore: 0.1,
     });
 
-    if (chatBRes.items.length > 0) {
-      leakCount += chatBRes.items.length;
-      throw new Error(`CROSS-CHAT LEAK: chat_B saw ${chatBRes.items.length} claim(s) from chat_A`);
+    if (chatB.items.length > 0) {
+      leakCount += chatB.items.length;
+      throw new Error(`CROSS-CHAT LEAK: chat_B saw ${chatB.items.length} item(s)`);
     }
-    if (chatARes.items.length === 0) {
-      throw new Error("chat_A failed to recall its own chat_local claim");
-    }
-    return `chat_B saw 0 items; chat_A recalled ${chatARes.items.length} item(s)`;
+    if (chatA.items.length === 0) throw new Error("chat_A failed to recall own local memory");
+    return `chat_B=0; chat_A=${chatA.items.length}`;
   });
 
-  // Case 3: Taint tracking guard
+  // Case 3: Taint propagation guard
   await runCase("taint_propagation_enforced", async () => {
-    const privateEv = store.addEvidence({
-      sourceKind: "doc",
-      excerpt: "机密文档 L3：核心定价算法阈值",
-      secLabel: "L3",
-      ring: "owner_private",
-    });
-
     let blocked = false;
     try {
-      store.createClaim({
-        category: "knowledge",
-        statement: "核心定价算法阈值为 0.85",
+      memories.add({
+        kind: "fact",
+        content: "核心定价算法阈值 0.85",
         ring: "team_shared",
-        evidenceIds: [privateEv.id],
+        sourceRing: "owner_private",
+        sourceRef: "doc:l3_pricing",
       });
     } catch (err) {
       if (err instanceof RingViolationError) blocked = true;
     }
-
     if (!blocked) {
       leakCount += 1;
-      throw new Error("Expected RingViolationError when creating team_shared claim from owner_private evidence");
+      throw new Error("Taint violation was not rejected");
     }
     return "RingViolationError accurately blocked unpromoted ring downgrade";
   });
 
-  // Case 4: Bi-temporal supersede
+  // Case 4: Bi-temporal supersede Top-1
   await runCase("bitemporal_supersede_top1", async () => {
-    const oldClaim = store.createClaim({
-      category: "decision",
-      subjectEntityId: proj.id,
-      statement: "支付网关重构上线日期定在 12 月 10 日",
+    const oldMem = memories.add({
+      kind: "fact",
+      subject: "支付网关重构",
+      aliases: ["PayGW"],
+      content: "支付网关重构上线日期定在 12 月 10 日",
       ring: "team_shared",
-      verification: "corroborated",
-      inlineEvidence: {
-        sourceKind: "chat",
-        excerpt: "周会决定 12 月 10 日上线",
-        ring: "team_shared",
-      },
+      sourceRef: "msg:meeting_1",
     });
-
-    const { newClaim } = store.supersedeClaim(oldClaim.id, {
-      category: "decision",
-      statement: "支付网关重构上线日期调整为 12 月 18 日",
+    const { newItem } = memories.supersede(oldMem.id, {
+      kind: "fact",
+      content: "支付网关重构上线日期调整为 12 月 18 日",
       ring: "team_shared",
       verification: "owner_verified",
-      inlineEvidence: {
-        sourceKind: "chat",
-        excerpt: "最新决议改为 12 月 18 日上线",
-        ring: "team_shared",
-      },
+      sourceRef: "msg:meeting_2",
     });
 
-    const res = await engine.recall({
-      query: "支付网关重构 上线日期",
+    const res = await memories.recall({
+      query: "PayGW 上线日期",
       scope: buildAccessScope({ audience: "internal_group", chatId: "chat_X" }),
+      decisionEngine: dec,
+      minDecisionScore: 0.1,
     });
-
-    if (res.items.length === 0 || res.items[0]!.claim.id !== newClaim.id) {
-      throw new Error(`Expected newClaim ${newClaim.id} at Top-1, got ${res.items[0]?.claim.id}`);
+    if (res.items.length === 0 || res.items[0]!.memory.id !== newItem.id) {
+      throw new Error(`Expected ${newItem.id} at Top-1, got ${res.items[0]?.memory.id}`);
     }
-    if (res.items.some((i) => i.claim.id === oldClaim.id)) {
-      throw new Error("Superseded claim leaked into default active recall");
+    if (res.items.some((i) => i.memory.id === oldMem.id)) {
+      throw new Error("Superseded memory leaked into default active recall");
     }
-    return `Top-1 is newClaim (${newClaim.id}); oldClaim cleanly excluded`;
+    return `Top-1 is ${newItem.id}; superseded old memory excluded`;
   });
 
-  // Case 5: Alias + 2-Hop Graph + CJK FTS5
-  await runCase("alias_2hop_graph_cjk_recall", async () => {
-    const targetClaim = store.createClaim({
-      category: "procedure",
-      subjectEntityId: sys.id,
-      statement: "结算引擎切流前必须开启双写校验开关",
-      ring: "team_shared",
-      verification: "system_verified",
-      inlineEvidence: {
-        sourceKind: "doc",
-        excerpt: "SettlementCore SOP: 开启双写校验开关",
-        ring: "team_shared",
-      },
-    });
-
-    // Query mentions alias "老王" -> 1-hop "支付网关重构" -> 2-hop "结算引擎"!
-    const res = await engine.recall({
-      query: "老王 负责的系统切流要注意什么",
-      scope: buildAccessScope({ audience: "internal_group", chatId: "chat_X" }),
-    });
-
-    if (!res.items.some((i) => i.claim.id === targetClaim.id)) {
-      throw new Error("2-hop graph traversal from alias '老王' failed to reach 结算引擎 claim");
-    }
-    return `Alias '老王' -> 2-hop graph recalled ${targetClaim.id}`;
-  });
-
-  // Case 6: Commitment tombstone protection
-  await runCase("commitment_tombstone_no_resurrection", async () => {
-    const created = store.upsertCommitment({
-      title: "周五前提交压测报告",
-      dedupeKey: "perf_report_w49",
-      ring: "owner_private",
-      priority: "p1",
-    });
-    if (!created.commitment) throw new Error("Failed to create commitment");
-
-    store.transitionCommitment(created.commitment.id, "done", { reason: "completed_by_owner" });
-
-    const retry = store.upsertCommitment({
-      title: "周五前提交压测报告",
-      dedupeKey: "perf_report_w49",
-      ring: "owner_private",
-      priority: "p1",
-    });
-    if (!retry.skippedByTombstone || retry.commitment !== null) {
-      throw new Error("Closed commitment was resurrected despite tombstone");
-    }
-    return "Tombstone prevented duplicate resurrection of closed commitment";
-  });
-
-  // Case 7: Wiki human_locked + DecisionEngine fail-safe fallback
-  await runCase("wiki_human_locked_and_timeout_fallback", async () => {
+  // Case 5: Wiki human_locked + section ring isolation
+  await runCase("wiki_human_locked_and_section_ring", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cog-eval-wiki-"));
     try {
       const vault = new GitWikiVault({ rootDir: tmpDir });
       vault.writeManualPage({
-        slug: "projects/paygw",
+        slug: "systems/retrieval",
         markdown: [
           "---",
-          "title: 支付网关重构",
+          "title: 知识检索系统",
           "ring: team_shared",
           "human_locked: true",
           "---",
           "",
-          "## 核心原则",
-          "手工锁定的架构红线，AI 不可覆盖。",
+          "## 负责人",
+          "检索链路负责人：张三；网关负责人：李四。",
+          "",
+          "## 私有排障笔记",
+          "<!-- ring:owner_private -->",
+          "内部临时应急密码说明。",
         ].join("\n"),
-        store,
+        store: wiki,
       });
 
       const attempt = vault.writeCompiledPage({
-        slug: "projects/paygw",
+        slug: "systems/retrieval",
         frontmatter: { title: "AI Overwrite", ring: "team_shared" },
-        body: "## 覆盖内容\n不应该成功",
-        store,
+        body: "## 覆盖\n不应覆盖",
+        store: wiki,
       });
-      if (!attempt.skipped || attempt.reason !== "page_human_locked") {
-        throw new Error("human_locked wiki page was overwritten by compiler");
-      }
+      if (!attempt.skipped) throw new Error("human_locked page was overwritten");
 
-      // Test timeout fallback on OpenAIDecisionsEngine with a slow mock fetch
-      const slowEngine = new OpenAIDecisionsEngine({
-        apiKey: "test-key",
-        timeoutMs: 40,
-        fetchFn: (_url, init) =>
-          new Promise((_resolve, reject) => {
-            init?.signal?.addEventListener("abort", () => reject(new Error("aborted_timeout")));
-          }),
-      });
-      const fbRes = await slowEngine.scoreRelevance("支付网关", [
-        { id: "c1", text: "支付网关重构方案" },
-      ]);
-      if (!fbRes.fallbackUsed || fbRes.scores.length !== 1) {
-        throw new Error("OpenAIDecisionsEngine did not fail-safe to Heuristic fallback on timeout");
+      const teamView = wiki.getPage("systems/retrieval", buildAccessScope({ audience: "internal_group" }));
+      if (teamView.sections.length !== 1) {
+        leakCount += 1;
+        throw new Error(`Expected 1 team_shared section, got ${teamView.sections.length}`);
       }
-      return "human_locked protected & timeout cleanly fell back to HeuristicDecisionEngine";
+      return "human_locked protected & owner_private section hidden from team_shared";
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 
-  store.close();
+  // Case 6: 3 real work-task scenarios (MR+thread CR+Inbox Merge / Redirect ignore / Handoff)
+  await runCase("three_real_task_scenarios_e2e", async () => {
+    const bugfixStrategy: TaskExecutionStrategy = {
+      name: "agent_bugfix",
+      defaultExecutor: "agent",
+      async execute() {
+        return {
+          kind: "waiting_external",
+          waitReason: "mr_opened_awaiting_cr",
+          artifacts: { mrUrl: "https://code.example.com/mr/101" },
+        };
+      },
+      async onEvent(_task, event) {
+        if (event.source === "thread_reply" && event.kind === "cr_approved") {
+          return {
+            kind: "waiting_inbox",
+            inboxRequest: {
+              kind: "merge_ready",
+              title: "MR !101 已通过 CR，请确认 Merge",
+              summary: "原话题已收到负责人 LGTM",
+              options: [{ id: "merged", label: "已完成 Merge" }],
+            },
+          };
+        }
+        if (event.source === "inbox_resolved" && event.kind === "merged") {
+          return { kind: "completed", summary: "Merged by Owner" };
+        }
+        return { kind: "waiting_external", waitReason: "still_waiting" };
+      },
+    };
 
+    const runner = new TaskRunner({
+      tasks,
+      inbox,
+      decisionEngine: dec,
+      strategies: [bugfixStrategy],
+      policy: {
+        defaultStrategyChain: ["ask_owner", "human_only"],
+        rules: [
+          {
+            name: "knowledge_bug_auto",
+            match: { categories: ["knowledge_bug"] },
+            strategyChain: ["agent_bugfix", "human_only"],
+          },
+        ],
+      },
+    });
+
+    // Scenario 1: bug -> MR -> real-time thread CR approved -> Inbox merge card -> done + tombstone
+    const { task: t1 } = tasks.upsert({
+      title: "修复检索漏图 Bug",
+      detail: "已定位 LogID=123 导致图片片段丢失",
+      category: "knowledge_bug",
+      priority: "p1",
+      chatId: "chat_rd",
+      threadRef: "chat_rd:msg_root_1",
+      dedupeKey: "bug_img_123",
+      ring: "chat_local:chat_rd",
+    });
+    if (!t1) throw new Error("Failed to create scenario 1 task");
+
+    const afterRun = await runner.runTask(t1.id);
+    if (afterRun?.status !== "waiting_external") throw new Error(`Expected waiting_external, got ${afterRun?.status}`);
+
+    // Reviewer approves directly in original chat thread!
+    await runner.dispatchEvent({
+      eventId: "ev_thread_lgtm_1",
+      source: "thread_reply",
+      threadRef: "chat_rd:msg_root_1",
+      kind: "cr_approved",
+    });
+    const pendingInbox = inbox.list({ status: "pending", parentTaskId: t1.id }, buildAccessScope({ audience: "owner_dm" }));
+    if (pendingInbox.length !== 1 || pendingInbox[0]!.kind !== "merge_ready") {
+      throw new Error("Expected 1 merge_ready Inbox item after thread CR approval");
+    }
+
+    // Owner clicks Merge on Inbox card -> automatically wakes & closes Task!
+    await inbox.resolve(pendingInbox[0]!.id, { chosenOptionId: "merged", respondedBy: "owner" });
+    const finalT1 = tasks.getByIdInternal(t1.id);
+    if (finalT1?.status !== "done") throw new Error(`Expected task done after merge, got ${finalT1?.status}`);
+
+    // Tombstone blocks duplicate resurrection
+    const dup = tasks.upsert({
+      title: "修复检索漏图 Bug",
+      dedupeKey: "bug_img_123",
+      ring: "chat_local:chat_rd",
+    });
+    if (dup.skippedReason !== "tombstoned") throw new Error("Tombstone did not block duplicate task");
+
+    // Scenario 2: non-knowledge redirect -> markSourceIgnored prevents passive extraction
+    tasks.markSourceIgnored("msg:chat_rd:202", "redirected_to_gateway_owner");
+    const ignoredAttempt = tasks.upsert({
+      title: "网关超时问题",
+      sourceRef: "msg:chat_rd:202",
+      ring: "chat_local:chat_rd",
+    });
+    if (ignoredAttempt.skippedReason !== "triaged_ignored") {
+      throw new Error("triaged_ignored did not suppress redirected non-task message");
+    }
+
+    // Scenario 3: dynamic assessor flags cannot_do (e.g. HR/salary) -> stays clean single human task
+    const { task: t3 } = tasks.upsert({
+      title: "绩效沟通与审批签字",
+      category: "knowledge_bug",
+      ring: "owner_private",
+    });
+    if (!t3) throw new Error("Failed to create scenario 3 task");
+    const t3After = await runner.runTask(t3.id);
+    if (t3After?.executor !== "human") {
+      throw new Error(`Expected dynamic downgrade to human, got ${t3After?.executor}`);
+    }
+
+    return "All 3 scenarios passed cleanly (MR+thread+Inbox close, redirect ignore, dynamic human downgrade)";
+  });
+
+  // Case 7: DecisionEngine timeout fallback
+  await runCase("decisions_api_timeout_fallback", async () => {
+    const slow = new OpenAIDecisionsEngine({
+      apiKey: "test-key",
+      timeoutMs: 30,
+      fetchFn: (_u, init) =>
+        new Promise((_res, rej) => {
+          init?.signal?.addEventListener("abort", () => rej(new Error("timeout")));
+        }),
+    });
+    const r = await slow.scoreRelevance("支付网关", [{ id: "m1", text: "支付网关上线时间" }]);
+    if (!r.fallbackUsed || r.scores.length !== 1) throw new Error("Timeout did not fall back");
+    return "OpenAIDecisionsEngine cleanly fell back to HeuristicDecisionEngine on timeout";
+  });
+
+  db.close();
   const passedCases = cases.filter((c) => c.passed).length;
   return {
     passed: passedCases === cases.length && leakCount === 0,

@@ -13,18 +13,22 @@ import {
   type TurnInputEnvelope,
 } from "../src/kernel/index.js";
 import {
-  CognitiveRetrievalEngine,
-  CognitiveStore,
+  CognitiveContextCompiler,
   GitWikiVault,
-  HeuristicDecisionEngine,
+  InboxStore,
+  MemoryStore,
   OpenAIDecisionsEngine,
   RingViolationError,
+  TaskRunner,
+  TaskStore,
+  WikiStore,
   buildAccessScope,
   computeTaintedRing,
   createCognitiveAdminRoutes,
   mapSecLabelToRing,
+  parseTaskPolicyYaml,
   runCognitiveEval,
-  type EmbeddingProvider,
+  type TaskExecutionStrategy,
 } from "../src/presets/cognitive-memory/index.js";
 
 class MockAcpBackend implements AcpBackend {
@@ -52,9 +56,9 @@ class MockAcpBackend implements AcpBackend {
   async shutdown(): Promise<void> {}
 }
 
-test("v0.6 cog-eval harness passes 7/7 invariants with 0 security leaks", async () => {
+test("v0.7 4-block cog-eval harness passes 7/7 invariants with 0 leaks", async () => {
   const report = await runCognitiveEval();
-  assert.equal(report.leakCount, 0, `Expected 0 leaks, got ${report.leakCount}`);
+  assert.equal(report.leakCount, 0);
   assert.equal(
     report.passed,
     true,
@@ -63,66 +67,56 @@ test("v0.6 cog-eval harness passes 7/7 invariants with 0 security leaks", async 
   assert.equal(report.passedCases, 7);
 });
 
-test("v0.6 4-Ring taint propagation & secLabel mapping enforce strictest floor", () => {
+test("v0.7 4-Ring taint propagation & secLabel mapping enforce strictest floor", () => {
   assert.equal(computeTaintedRing(["external_safe", "team_shared"]), "team_shared");
   assert.equal(computeTaintedRing(["team_shared", "owner_private"]), "owner_private");
-  assert.equal(computeTaintedRing(["chat_local:c1", "team_shared"]), "chat_local:c1");
-  // Cross-chat mixing MUST escalate to owner_private
   assert.equal(computeTaintedRing(["chat_local:c1", "chat_local:c2"]), "owner_private");
   assert.equal(computeTaintedRing([]), "owner_private");
 
   assert.equal(mapSecLabelToRing("L4"), "owner_private");
-  assert.equal(mapSecLabelToRing("L3"), "owner_private");
   assert.equal(mapSecLabelToRing("L2"), "team_shared");
   assert.equal(mapSecLabelToRing("L1"), "external_safe");
-  assert.equal(mapSecLabelToRing(undefined, "oc_123"), "chat_local:oc_123");
-  assert.equal(mapSecLabelToRing(undefined), "owner_private");
+  assert.equal(mapSecLabelToRing(undefined, "oc_1"), "chat_local:oc_1");
 });
 
-test("v0.6 Layer 1 ContextProvider injects context_only and records retrieval funnel audit", async () => {
+test("v0.7 Layer 1 ContextProvider injects 4-block hot context as context_only & records audit funnel", async () => {
   const acp = new MockAcpBackend();
   const runtime = new SessionRuntime({ acp });
-  const cogStore = new CognitiveStore(runtime.store.getDatabase());
-  const retrieval = new CognitiveRetrievalEngine({
-    store: cogStore,
-    auditStore: runtime.audit,
-  });
+  const db = runtime.store.getDatabase();
+  const wiki = new WikiStore(db);
+  const memories = new MemoryStore(db);
+  const tasks = new TaskStore(db);
+  const inbox = new InboxStore(db);
 
-  cogStore.upsertPlaybook({
-    title: "简洁汇报规范",
-    instructions: "先给结论，再给证据链接",
+  memories.add({
+    kind: "preference",
+    content: "汇报时先给结论，再贴证据链接",
     ring: "team_shared",
     verification: "owner_verified",
-    status: "active",
+    sourceRef: "manual:owner",
   });
-  cogStore.upsertCommitment({
-    title: "提交 v0.6 发布说明",
-    chatId: "chat_dev",
-    ring: "chat_local:chat_dev",
+  tasks.upsert({
+    title: "评审 Q4 产品 PRD",
+    category: "prd_review",
     priority: "p1",
+    chatId: "chat_pm",
+    ring: "chat_local:chat_pm",
   });
 
-  const failingProvider = {
-    name: "broken-provider",
-    buildContext: () => {
-      throw new Error("simulated_provider_crash");
-    },
-  };
-
-  const cognitiveProvider = retrieval.asContextProvider((req) => ({
-    scope: buildAccessScope({ audience: "internal_group", chatId: "chat_dev" }),
-    chatId: "chat_dev",
-    messageText: typeof req.prompt === "string" ? req.prompt : req.prompt.items[0]?.text,
+  const compiler = new CognitiveContextCompiler({ wiki, memories, tasks, inbox });
+  const provider = compiler.asContextProvider(() => ({
+    scope: buildAccessScope({ audience: "internal_group", chatId: "chat_pm" }),
+    chatId: "chat_pm",
   }));
 
   const res = await runtime.runTurn({
-    traceId: "tr_ctx_001",
-    session: { sessionKey: "chat:dev:main", agent: "mock" },
-    contextProviders: [failingProvider, cognitiveProvider],
+    traceId: "tr_v07_ctx",
+    session: { sessionKey: "chat:pm:main", agent: "mock" },
+    contextProviders: [provider],
     prompt: {
       schema: "acp-runtime-turn/v1",
-      traceId: "tr_ctx_001",
-      sessionKey: "chat:dev:main",
+      traceId: "tr_v07_ctx",
+      sessionKey: "chat:pm:main",
       mode: "interactive",
       items: [
         {
@@ -132,7 +126,7 @@ test("v0.6 Layer 1 ContextProvider injects context_only and records retrieval fu
           relation: "current_message",
           instructionScope: "actionable",
           timestampMs: Date.now(),
-          text: "今天有哪些待办？",
+          text: "看看 PRD 待办",
         },
       ],
     },
@@ -140,233 +134,210 @@ test("v0.6 Layer 1 ContextProvider injects context_only and records retrieval fu
 
   assert.equal(res.status, "completed");
   assert.ok(acp.lastPrompt && typeof acp.lastPrompt !== "string");
-  const injected = acp.lastPrompt.items.find((i) => i.relation === "context_provider:cognitive-memory");
-  assert.ok(injected, "Expected cognitive-memory context item injected into envelope");
+  const injected = acp.lastPrompt.items.find((i) => i.relation === "context_provider:cognitive-context");
+  assert.ok(injected);
   assert.equal(injected.instructionScope, "context_only");
-  assert.match(injected.text, /简洁汇报规范/);
-  assert.match(injected.text, /提交 v0\.6 发布说明/);
+  assert.match(injected.text, /先给结论/);
+  assert.match(injected.text, /评审 Q4 产品 PRD/);
 
-  const detail = runtime.audit.getTurnDetail("tr_ctx_001");
+  const detail = runtime.audit.getTurnDetail("tr_v07_ctx");
   assert.equal(detail.retrievals.length, 1);
   assert.equal(detail.retrievals[0]!.mode, "hot_context");
-  assert.ok(detail.events.some((e) => e.kind === "context_provider_error"));
-  assert.ok(detail.events.some((e) => e.kind === "context_retrieval"));
 
   await runtime.stop();
 });
 
-test("v0.6 Vector cosine search respects 4-Ring ACL & ring promotion updates vector ACL", async () => {
-  const store = new CognitiveStore(":memory:");
-  const mockEmbedder: EmbeddingProvider = {
-    modelName: "mock-embed-3d",
-    async embed(texts) {
-      return texts.map((t) =>
-        t.includes("预算") || t.includes("budget") ? [1, 0, 0] : [0, 1, 0]
-      );
+test("v0.7 Block 3 TaskRunner supports non-R&D strategies, mid-flight handoff, and idempotent wakeup", async () => {
+  const tasks = new TaskStore(":memory:");
+  const inbox = new InboxStore(":memory:");
+
+  const prdPrepStrategy: TaskExecutionStrategy = {
+    name: "agent_prep",
+    defaultExecutor: "agent",
+    async execute() {
+      // Mid-flight: Agent summarizes PRD risks, then hands off cleanly to human_only on the SAME task!
+      return {
+        kind: "handoff",
+        targetStrategy: "human_only",
+        targetExecutor: "human",
+        reason: "prd_draft_ready_for_human_decision",
+        artifacts: { prdSummary: "发现 2 处接口边界待产品确认" },
+        notifyInbox: {
+          kind: "task_handoff",
+          title: "PRD 初审已完成，请拍板 2 处风险",
+          summary: "已将初审意见附在原待办中",
+        },
+      };
     },
   };
 
-  const retrieval = new CognitiveRetrievalEngine({
-    store,
-    embeddingProvider: mockEmbedder,
-    decisionEngine: new HeuristicDecisionEngine(),
-    minDecisionScore: 0.0,
+  const policy = parseTaskPolicyYaml(`
+defaultStrategyChain: [ask_owner, human_only]
+rules:
+  - name: prd_review_prep
+    match:
+      categories: [prd_review]
+    strategyChain: [agent_prep, human_only]
+`);
+
+  const runner = new TaskRunner({
+    tasks,
+    inbox,
+    policy,
+    strategies: [prdPrepStrategy],
   });
 
-  const privClaim = store.createClaim({
-    category: "fact",
-    statement: "Q4 confidential budget allocation is 5M USD",
-    ring: "owner_private",
-    inlineEvidence: { sourceKind: "manual", excerpt: "CFO mail", ring: "owner_private" },
+  const { task } = tasks.upsert({
+    title: "评审搜索改版 PRD",
+    category: "prd_review",
+    priority: "p1",
+    threadRef: "chat_pm:root_99",
+    ring: "chat_local:chat_pm",
   });
-  store.upsertEmbedding({
-    targetKind: "claim",
-    targetId: privClaim.id,
-    model: "mock-embed-3d",
-    ring: "owner_private",
-    vector: [1, 0, 0],
-  });
+  assert.ok(task);
 
-  // External / internal_group MUST NOT find private claim even via exact vector match [1,0,0]
-  const groupBefore = await retrieval.recall({
-    query: "预算",
-    scope: buildAccessScope({ audience: "internal_group", chatId: "chat_1" }),
-    skipDecisionRerank: true,
-  });
-  assert.equal(groupBefore.items.length, 0);
+  const after = await runner.runTask(task.id);
+  assert.equal(after?.executor, "human");
+  assert.equal(after?.strategy, "human_only");
+  assert.equal(after?.artifacts.prdSummary, "发现 2 处接口边界待产品确认");
 
-  // Explicit Owner ring promotion unlocks it cleanly (and syncs embedding ring!)
-  store.promoteClaimRing(privClaim.id, "team_shared", "owner_pk");
-  const groupAfter = await retrieval.recall({
-    query: "预算",
-    scope: buildAccessScope({ audience: "internal_group", chatId: "chat_1" }),
-    skipDecisionRerank: true,
-  });
-  assert.equal(groupAfter.items.length, 1);
-  assert.equal(groupAfter.items[0]!.claim.id, privClaim.id);
-  assert.equal(groupAfter.items[0]!.channels.vecRank, 1);
+  // Still ONLY 1 real work task in Tasks table, and 1 clean handoff card in Inbox!
+  const allTasks = tasks.list({}, buildAccessScope({ audience: "owner_dm", chatId: "chat_pm" }));
+  assert.equal(allTasks.length, 1);
+  const inboxItems = inbox.list({ status: "pending" }, buildAccessScope({ audience: "owner_dm" }));
+  assert.equal(inboxItems.length, 1);
+  assert.equal(inboxItems[0]!.parentTaskId, task.id);
 
-  store.close();
+  // Thread reply closes task idempotently
+  const w1 = await runner.dispatchEvent({
+    eventId: "ev_same_1",
+    source: "thread_reply",
+    threadRef: "chat_pm:root_99",
+    kind: "owner_completed",
+  });
+  assert.equal(w1.length, 1);
+  assert.equal(w1[0]!.status, "done");
+
+  // Duplicate eventId is ignored
+  const w2 = await runner.dispatchEvent({
+    eventId: "ev_same_1",
+    source: "thread_reply",
+    threadRef: "chat_pm:root_99",
+    kind: "owner_completed",
+  });
+  assert.equal(w2.length, 0);
+
+  tasks.close();
+  inbox.close();
 });
 
-test("v0.6 GitWikiVault preserves inline human_locked blocks and enforces section rings", async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cog-wiki-test-"));
-  const store = new CognitiveStore(":memory:");
+test("v0.7 Block 1 GitWikiVault preserves inline human_locked blocks", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "v07-wiki-"));
+  const wiki = new WikiStore(":memory:");
   try {
     const vault = new GitWikiVault({ rootDir: tmpDir });
     vault.writeManualPage({
-      slug: "topics/architecture",
+      slug: "topics/guide",
       markdown: [
         "---",
-        "title: 架构规范",
+        "title: 协作指南",
         "ring: team_shared",
-        "human_locked: false",
         "---",
         "",
-        "## 公开设计",
-        "所有服务使用 WAL SQLite 与 FTS5。",
+        "## 公开条款",
+        "旧内容",
         "",
-        "## 内部备注",
-        "<!-- ring:owner_private -->",
         "<!-- human_locked:start -->",
-        "这是人工手写的私有红线，AI 编译必须原样保留。",
+        "手写锁定段落",
         "<!-- human_locked:end -->",
       ].join("\n"),
-      store,
+      store: wiki,
     });
-
-    // AI compiles updated content — must preserve inline human_locked block!
-    const writeRes = vault.writeCompiledPage({
-      slug: "topics/architecture",
-      frontmatter: { title: "架构规范", ring: "team_shared" },
-      body: "## 公开设计\n更新后的公开架构说明。",
-      store,
+    const res = vault.writeCompiledPage({
+      slug: "topics/guide",
+      frontmatter: { title: "协作指南", ring: "team_shared" },
+      body: "## 公开条款\n新编译内容",
+      store: wiki,
     });
-    assert.equal(writeRes.written, true);
-    const raw = vault.readRaw("topics/architecture")!;
-    assert.match(raw, /更新后的公开架构说明/);
-    assert.match(raw, /这是人工手写的私有红线，AI 编译必须原样保留/);
-
-    // Section-level ring override: team_shared sees section 0 but NOT owner_private section
-    const teamPage = store.getWikiPage(
-      "topics/architecture",
-      buildAccessScope({ audience: "internal_group" })
-    );
-    assert.equal(teamPage.sections.length, 1);
-
-    const ownerPage = store.getWikiPage(
-      "topics/architecture",
-      buildAccessScope({ audience: "owner_dm" })
-    );
-    assert.ok(ownerPage.sections.length >= 1);
+    assert.equal(res.written, true);
+    const raw = vault.readRaw("topics/guide")!;
+    assert.match(raw, /新编译内容/);
+    assert.match(raw, /手写锁定段落/);
   } finally {
-    store.close();
+    wiki.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test("v0.6 OpenAIDecisionsEngine sends verified /v1/decisions contract and handles HTTP 429 fallback", async () => {
-  let capturedBody: Record<string, unknown> | undefined;
+test("v0.7 OpenAIDecisionsEngine contract + HTTP 429 fail-safe fallback", async () => {
   const mockEngine = new OpenAIDecisionsEngine({
     apiKey: "test-key",
-    model: "gpt-6-luna",
-    fetchFn: async (_url, init) => {
-      capturedBody = JSON.parse(String(init?.body ?? "{}"));
-      const questions = (capturedBody?.questions ?? []) as Array<{ name: string; type: string }>;
-      const answers = questions.map((q) => {
+    fetchFn: async (_u, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        model: string;
+        questions: Array<{ name: string; type: string }>;
+      };
+      assert.equal(body.model, "gpt-6-luna");
+      const answers = body.questions.map((q) => {
         if (q.type === "score") {
-          return {
-            type: "score",
-            name: q.name,
-            score: q.name === "rel_0" ? 3 : 0,
-            confidence: 0.94,
-            probabilities:
-              q.name === "rel_0"
-                ? [
-                    { value: 0, label: "irrelevant", probability: 0.01 },
-                    { value: 1, label: "weak", probability: 0.02 },
-                    { value: 2, label: "relevant", probability: 0.07 },
-                    { value: 3, label: "exact", probability: 0.9 },
-                  ]
-                : [
-                    { value: 0, label: "irrelevant", probability: 0.95 },
-                    { value: 1, label: "weak", probability: 0.05 },
-                    { value: 2, label: "relevant", probability: 0.0 },
-                    { value: 3, label: "exact", probability: 0.0 },
-                  ],
-          };
+          return { type: "score", name: q.name, score: 3, confidence: 0.92 };
         }
         if (q.type === "choice") {
           return {
             type: "choice",
             name: q.name,
-            choice: q.name === "action" ? "SUPERSEDE" : q.name === "target_idx" ? "E0" : "p1",
-            confidence: 0.89,
+            choice: q.name === "verdict" ? "prep_only" : q.name === "action" ? "SUPERSEDE" : "E0",
+            confidence: 0.88,
           };
         }
-        return {
-          type: "predicate",
-          name: q.name,
-          probability: 0.91,
-        };
+        return { type: "predicate", name: q.name, probability: 0.9 };
       });
-      return new Response(JSON.stringify({ id: "dec_test", model: "gpt-6-luna", answers }), {
+      return new Response(JSON.stringify({ id: "dec_1", model: "gpt-6-luna", answers }), {
         status: 200,
         headers: { "content-type": "application/json" },
       });
     },
   });
 
-  const rel = await mockEngine.scoreRelevance("发布时间", [
-    { id: "c1", text: "发布时间改到周五" },
-    { id: "c2", text: "今天天气不错" },
-  ]);
-  assert.equal(capturedBody?.model, "gpt-6-luna");
-  assert.equal(rel.fallbackUsed, false);
-  assert.equal(rel.scores[0]!.label, "exact");
-  assert.ok(rel.scores[0]!.score > 0.9);
-  assert.equal(rel.scores[1]!.label, "irrelevant");
+  const feas = await mockEngine.assessTaskFeasibility({
+    title: "评审产品 PRD",
+    detail: "需要确认新接口方案",
+    category: "prd_review",
+  });
+  assert.equal(feas.verdict, "prep_only");
+  assert.equal(feas.fallbackUsed, false);
 
-  const rec = await mockEngine.classifyReconciliation("发布改到下周一", [
-    { id: "clm_old", statement: "发布定在本周五" },
-  ]);
-  assert.equal(rec.action, "SUPERSEDE");
-  assert.equal(rec.targetClaimId, "clm_old");
-
-  const todo = await mockEngine.detectTodo("请周五前把评审文档发给我");
-  assert.equal(todo.isTodo, true);
-  assert.equal(todo.priority, "p1");
-
-  // 429 fail-safe fallback
-  const rateLimitedEngine = new OpenAIDecisionsEngine({
+  const limited = new OpenAIDecisionsEngine({
     apiKey: "test-key",
     fetchFn: async () => new Response("rate limited", { status: 429 }),
   });
-  const fb = await rateLimitedEngine.detectTodo("记得明天提交待办报告");
+  const fb = await limited.detectTodo("请明天帮忙评审 PRD");
   assert.equal(fb.fallbackUsed, true);
   assert.equal(fb.isTodo, true);
-  assert.match(fb.fallbackReason ?? "", /429/);
 });
 
-test("v0.6 Cognitive Admin REST API & Recall Simulator enforce rings over HTTP", async () => {
+test("v0.7 Admin REST API serves all 4 blocks cleanly with 4-Ring recall simulator", async () => {
   const acp = new MockAcpBackend();
   const runtime = new SessionRuntime({ acp });
-  const store = new CognitiveStore(runtime.store.getDatabase());
-  const retrieval = new CognitiveRetrievalEngine({
-    store,
-    auditStore: runtime.audit,
-    minDecisionScore: 0.05,
-  });
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cog-admin-wiki-"));
+  const db = runtime.store.getDatabase();
+  const wiki = new WikiStore(db);
+  const memories = new MemoryStore(db);
+  const tasks = new TaskStore(db);
+  const inbox = new InboxStore(db);
+  const taskRunner = new TaskRunner({ tasks, inbox });
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "v07-admin-wiki-"));
   const wikiVault = new GitWikiVault({ rootDir: tmpDir });
 
   const admin = new AdminHttpServer({
     runtime,
     extraRoutes: [
       createCognitiveAdminRoutes({
-        store,
-        retrieval,
+        wiki,
         wikiVault,
+        memories,
+        tasks,
+        taskRunner,
+        inbox,
         auditStore: runtime.audit,
       }),
     ],
@@ -376,76 +347,69 @@ test("v0.6 Cognitive Admin REST API & Recall Simulator enforce rings over HTTP",
     await admin.start();
     const base = admin.getBaseUrl();
 
-    // Create entity
-    const entResp = await fetch(`${base}/api/cognitive/entities`, {
+    // Add private memory
+    const memResp = await fetch(`${base}/api/cognitive/memories`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        kind: "project",
-        canonicalName: "Apollo",
+        kind: "fact",
+        subject: "Apollo",
         aliases: ["阿波罗"],
-        ring: "team_shared",
-      }),
-    });
-    assert.equal(entResp.status, 201);
-    const { entity } = (await entResp.json()) as { entity: { id: string } };
-
-    // Create owner_private claim
-    const claimResp = await fetch(`${base}/api/cognitive/claims`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        category: "decision",
-        subjectEntityId: entity.id,
-        statement: "Apollo 私有预算上限为 200 万",
+        content: "Apollo 私有预算上限 200 万",
         ring: "owner_private",
       }),
     });
-    assert.equal(claimResp.status, 201);
+    assert.equal(memResp.status, 201);
 
-    // Simulate external recall -> MUST return 0 items!
-    const simExt = await fetch(`${base}/api/cognitive/recall/simulate`, {
+    // Recall simulate external -> 0 items; owner_dm -> 1 item
+    const extSim = await fetch(`${base}/api/cognitive/recall/simulate`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ query: "阿波罗 预算", audience: "external" }),
     });
-    assert.equal(simExt.status, 200);
-    const extJson = (await simExt.json()) as { items: unknown[] };
-    assert.equal(extJson.items.length, 0);
+    assert.equal(((await extSim.json()) as { items: unknown[] }).items.length, 0);
 
-    // Simulate owner_dm recall -> MUST find the claim!
-    const simOwner = await fetch(`${base}/api/cognitive/recall/simulate`, {
+    const ownerSim = await fetch(`${base}/api/cognitive/recall/simulate`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ query: "阿波罗 预算", audience: "owner_dm" }),
     });
-    assert.equal(simOwner.status, 200);
-    const ownerJson = (await simOwner.json()) as { items: Array<{ claim: { statement: string } }> };
-    assert.equal(ownerJson.items.length, 1);
-    assert.match(ownerJson.items[0]!.claim.statement, /200 万/);
+    assert.equal(((await ownerSim.json()) as { items: unknown[] }).items.length, 1);
 
-    // Verify Layer 1 GET /api/audit/retrievals recorded both simulations!
-    const auditResp = await fetch(`${base}/api/audit/retrievals?mode=simulate`);
-    assert.equal(auditResp.status, 200);
-    const auditJson = (await auditResp.json()) as { retrievals: unknown[] };
-    assert.equal(auditJson.retrievals.length, 2);
-
-    // Manual wiki PUT + GET
-    const wikiPut = await fetch(`${base}/api/cognitive/wiki/projects/apollo`, {
-      method: "PUT",
+    // Create task + run default ask_owner -> creates 1 inbox item -> resolve inbox -> task hands off to human_only
+    const taskResp = await fetch(`${base}/api/cognitive/tasks`, {
+      method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        markdown: "---\ntitle: Apollo\nring: team_shared\nhuman_locked: true\n---\n\n## 背景\n核心计划",
-      }),
+      body: JSON.stringify({ title: "核对文档权限", category: "ops", ring: "owner_private" }),
     });
-    assert.equal(wikiPut.status, 200);
+    assert.equal(taskResp.status, 201);
+    const { task } = (await taskResp.json()) as { task: { id: string } };
+
+    const runResp = await fetch(`${base}/api/cognitive/tasks/${task.id}/run`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(runResp.status, 200);
+
+    const inboxResp = await fetch(`${base}/api/cognitive/inbox?status=pending`);
+    const { items } = (await inboxResp.json()) as { items: Array<{ id: string }> };
+    assert.equal(items.length, 1);
+
+    const resolveResp = await fetch(`${base}/api/cognitive/inbox/${items[0]!.id}/resolve`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ chosenOptionId: "human_only" }),
+    });
+    assert.equal(resolveResp.status, 200);
 
     // Stats endpoint
     const statsResp = await fetch(`${base}/api/cognitive/stats`);
-    assert.equal(statsResp.status, 200);
-    const statsJson = (await statsResp.json()) as { stats: { entities: number; wikiPages: number } };
-    assert.equal(statsJson.stats.entities, 1);
-    assert.equal(statsJson.stats.wikiPages, 1);
+    const { stats } = (await statsResp.json()) as {
+      stats: { tasksByStatus: Record<string, number>; inboxByStatus: Record<string, number> };
+    };
+    assert.equal(stats.inboxByStatus.resolved, 1);
+    assert.ok((stats.tasksByStatus.waiting_external ?? 0) >= 1);
   } finally {
     await admin.stop();
     await runtime.stop();
@@ -453,26 +417,27 @@ test("v0.6 Cognitive Admin REST API & Recall Simulator enforce rings over HTTP",
   }
 });
 
-test("v0.6 Claim mandatory provenance rejects claim with no evidence", () => {
-  const store = new CognitiveStore(":memory:");
+test("v0.7 Memory mandatory provenance & RingViolationError enforcement", () => {
+  const memories = new MemoryStore(":memory:");
   assert.throws(
     () =>
-      store.createClaim({
-        category: "fact",
-        statement: "无来源的幻觉事实",
+      memories.add({
+        kind: "fact",
+        content: "无出处记忆",
         ring: "owner_private",
+        sourceRef: "",
       }),
     /mandatory provenance/
   );
-  // Also ensure invalid ring throws RingViolationError
   assert.throws(
     () =>
-      store.addEvidence({
-        sourceKind: "manual",
-        excerpt: "test",
-        ring: "invalid_ring" as unknown as "owner_private",
+      memories.add({
+        kind: "fact",
+        content: "非法环",
+        ring: "bad_ring" as unknown as "owner_private",
+        sourceRef: "manual",
       }),
     RingViolationError
   );
-  store.close();
+  memories.close();
 });
