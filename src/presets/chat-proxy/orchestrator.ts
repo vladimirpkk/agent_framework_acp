@@ -96,7 +96,23 @@ export interface ChatProxyOrchestratorOptions {
     value: Record<string, unknown>;
     summary?: string;
   }) => Promise<{ ok: boolean; error?: string }>;
-  extraToolsProvider?: (grant: TurnGrant) => SessionTool[];
+  extraToolsProvider?: (
+    grant: TurnGrant,
+    turnCtx?: {
+      chatId: string;
+      anchor: string;
+      principal: PersonalPrincipal;
+      traceId: string;
+    }
+  ) => SessionTool[];
+  /** Optional observer invoked after an approved (or edited-and-sent) draft is delivered. */
+  onDraftSent?: (args: {
+    draft: DraftOutboxRow;
+    originalText: string;
+    finalText: string;
+    edited: boolean;
+    sentMsgId: string;
+  }) => Promise<void> | void;
   onTurnSettled?: (summary: TurnSummary) => void;
 }
 
@@ -602,6 +618,8 @@ export class ChatProxyOrchestrator {
           ? payload.text
           : undefined;
 
+      const existingBeforeClaim = this.chatStore.getDraft(draftId);
+      const originalDraftText = existingBeforeClaim?.text ?? "";
       const claimed = this.chatStore.claimDraftForSending(draftId, editedText);
       if (!claimed) return;
 
@@ -656,6 +674,17 @@ export class ChatProxyOrchestrator {
               claimed.ownerCardMsgId,
               `✅ 已发送 (msgId: ${sentMsgId})`
             );
+          }
+          if (this.opts.onDraftSent) {
+            void Promise.resolve(
+              this.opts.onDraftSent({
+                draft: claimed,
+                originalText: originalDraftText,
+                finalText: claimed.text,
+                edited: event.action === "draft.edit_and_send" && originalDraftText !== claimed.text,
+                sentMsgId,
+              })
+            ).catch(() => {});
           }
         } else {
           const retryable = Boolean(res.notDelivered);
@@ -1061,7 +1090,13 @@ export class ChatProxyOrchestrator {
           : undefined,
     });
 
-    const extraTools = this.opts.extraToolsProvider?.(grant) ?? [];
+    const extraTools =
+      this.opts.extraToolsProvider?.(grant, {
+        chatId: batch.chatId,
+        anchor: batch.anchor,
+        principal: batch.principal,
+        traceId,
+      }) ?? [];
     const escalationTools =
       this.opts.escalationBroker && grant.allowedOutputPorts.includes("whisper_owner")
         ? [createAskHumanTool(this.opts.escalationBroker)]
@@ -1111,6 +1146,10 @@ export class ChatProxyOrchestrator {
           accountId: batch.principal.accountId,
           chatId: batch.chatId,
           anchor: batch.anchor,
+          actorId: batch.principal.actorId,
+          isOwner: batch.principal.isOwner,
+          isSelfChat: batch.principal.isSelfChat,
+          isExternalChat: batch.principal.isExternalChat,
           executionMode: grant.executionMode,
           isPassive: Boolean(grant.isPassive),
           ruleName: grant.ruleName,
