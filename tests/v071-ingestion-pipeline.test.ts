@@ -326,3 +326,97 @@ test("v0.7.1 Admin REST exposes POST /api/cognitive/command and POST /api/cognit
     await runtime.stop();
   }
 });
+
+test("v0.7.3 IngestionPipeline enforces default-deny documentTaskAllowlist for Wiki/Doc sources", async () => {
+  const acp = new CapturingMockAcpBackend();
+  // Even if LLM ignores the prompt hint and returns tasks, pipeline MUST drop them unless allowlisted!
+  acp.replyText = JSON.stringify({
+    memories: [{ kind: "fact", subject: "周度需求", content: "新增 2 个检索优化项" }],
+    tasks: [{ title: "修复检索排序回归", detail: "来源文档待办", category: "bugfix", priority: "p1" }],
+    wikiPage: { slug: "topics/doc-gate", title: "测试文档", body: "## 概况\n正文内容。" },
+  });
+
+  const runtime = new SessionRuntime({ acp });
+  const db = runtime.store.getDatabase();
+  const wiki = new WikiStore(db);
+  const memories = new MemoryStore(db);
+  const tasks = new TaskStore(db);
+  const inbox = new InboxStore(db);
+
+  const policy = parseIngestionPolicyYaml(`
+autoTasks: review_in_inbox
+documentTaskAllowlist:
+  - "https://example.com/wiki/ALLOW_TOKEN_1"
+  - "*行动项*"
+`);
+  assert.deepEqual(policy.documentTaskAllowlist, [
+    "https://example.com/wiki/ALLOW_TOKEN_1",
+    "*行动项*",
+  ]);
+
+  const extractor = new LlmSignalExtractor(
+    new AcpTextCompleter({ runtime, workerId: "codex-extractor", lane: "ingest" })
+  );
+  const ingestion = new IngestionPipeline({
+    db,
+    wiki,
+    memories,
+    tasks,
+    inbox,
+    extractor,
+    policy,
+  });
+
+  try {
+    // 1. Unallowlisted document -> wiki + memory saved, tasks strictly blocked (0 tasks, 0 inbox)!
+    const blocked = await ingestion.ingest({
+      sourceType: "document",
+      sourceId: "doc:blocked-1",
+      sourceRef: "https://example.com/wiki/NOT_ALLOWED",
+      title: "历史方案归档",
+      ring: "owner_private",
+      text: "需要跟进修复检索排序回归",
+    });
+    assert.equal(blocked.memoriesAdded.length, 1);
+    assert.equal(blocked.wikiUpdatedSlug, "topics/doc-gate");
+    assert.equal(blocked.tasksCreated.length, 0);
+    assert.equal(blocked.inboxCreated.length, 0);
+    assert.match(JSON.stringify(acp.lastInput!.prompt), /TaskExtraction: DISABLED/);
+
+    // 2. Allowlisted by URL token -> tasks extracted into Inbox!
+    const allowedByUrl = await ingestion.ingest({
+      sourceType: "document",
+      sourceId: "doc:allowed-1",
+      sourceRef: "https://example.com/wiki/ALLOW_TOKEN_1?from=copy",
+      title: "普通标题",
+      ring: "owner_private",
+      text: "需要跟进修复检索排序回归",
+    });
+    assert.equal(allowedByUrl.inboxCreated.length, 1);
+    assert.doesNotMatch(JSON.stringify(acp.lastInput!.prompt), /TaskExtraction: DISABLED/);
+
+    // 3. Allowlisted by title glob (*行动项*) -> tasks extracted into Inbox!
+    const allowedByGlob = await ingestion.ingest({
+      sourceType: "document",
+      sourceId: "doc:allowed-2",
+      sourceRef: "https://example.com/wiki/OTHER_TOKEN",
+      title: "Q4 重点行动项清单",
+      ring: "owner_private",
+      text: "需要跟进修复检索排序回归",
+    });
+    assert.equal(allowedByGlob.inboxCreated.length, 1);
+
+    // 4. Non-document source (conversation) is unaffected by document allowlist!
+    const chatRes = await ingestion.ingest({
+      sourceType: "conversation",
+      sourceId: "chat:c1:1",
+      sourceRef: "chat:c1",
+      chatId: "c1",
+      ring: "owner_private",
+      text: "请你明天前帮忙修复检索排序回归",
+    });
+    assert.equal(chatRes.inboxCreated.length, 1);
+  } finally {
+    await runtime.stop();
+  }
+});

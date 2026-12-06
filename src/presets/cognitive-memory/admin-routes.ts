@@ -350,6 +350,8 @@ export function createCognitiveAdminRoutes(opts: CognitiveAdminRoutesOptions): A
             typeof body.ring === "string" && isValidVisibilityRing(body.ring) ? body.ring : undefined,
           chatId: typeof body.chatId === "string" ? body.chatId : undefined,
           author: typeof body.author === "string" ? body.author : "admin",
+          force: Boolean(body.force),
+          allowDocumentTasks: Boolean(body.allowDocumentTasks),
         });
         sendJson(200, { report });
         return true;
@@ -359,19 +361,25 @@ export function createCognitiveAdminRoutes(opts: CognitiveAdminRoutesOptions): A
         sendJson(400, { error: "uri_or_text_required" });
         return true;
       }
-      const report = await ingestion.ingest({
-        sourceType: (typeof body.sourceType === "string" ? body.sourceType : "document") as RawSourceType,
-        sourceId: typeof body.sourceId === "string" ? body.sourceId : `api:${Date.now()}`,
-        revision: typeof body.revision === "string" ? body.revision : undefined,
-        sourceRef: typeof body.sourceRef === "string" ? body.sourceRef : "api:ingest",
-        ring:
-          typeof body.ring === "string" && isValidVisibilityRing(body.ring) ? body.ring : undefined,
-        secLabel: typeof body.secLabel === "string" ? body.secLabel : undefined,
-        chatId: typeof body.chatId === "string" ? body.chatId : undefined,
-        threadRef: typeof body.threadRef === "string" ? body.threadRef : undefined,
-        title: typeof body.title === "string" ? body.title : undefined,
-        text,
-      });
+      const report = await ingestion.ingest(
+        {
+          sourceType: (typeof body.sourceType === "string" ? body.sourceType : "document") as RawSourceType,
+          sourceId: typeof body.sourceId === "string" ? body.sourceId : `api:${Date.now()}`,
+          revision: typeof body.revision === "string" ? body.revision : undefined,
+          sourceRef: typeof body.sourceRef === "string" ? body.sourceRef : "api:ingest",
+          ring:
+            typeof body.ring === "string" && isValidVisibilityRing(body.ring) ? body.ring : undefined,
+          secLabel: typeof body.secLabel === "string" ? body.secLabel : undefined,
+          chatId: typeof body.chatId === "string" ? body.chatId : undefined,
+          threadRef: typeof body.threadRef === "string" ? body.threadRef : undefined,
+          title: typeof body.title === "string" ? body.title : undefined,
+          text,
+        },
+        {
+          force: Boolean(body.force),
+          allowDocumentTasks: Boolean(body.allowDocumentTasks),
+        }
+      );
       sendJson(200, { report });
       return true;
     }

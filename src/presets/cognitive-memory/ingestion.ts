@@ -232,9 +232,14 @@ export interface ExtractedSignals {
   forgetQuery?: string;
 }
 
+export interface SignalExtractOptions {
+  /** Whether candidate work-task extraction is allowed for this source item (false for unallowlisted documents). */
+  extractTasks?: boolean;
+}
+
 export interface SignalExtractor {
   readonly name: string;
-  extract(item: RawSourceItem): Promise<ExtractedSignals>;
+  extract(item: RawSourceItem, opts?: SignalExtractOptions): Promise<ExtractedSignals>;
 }
 
 export interface ParsedManualCommand {
@@ -357,12 +362,15 @@ export class LlmSignalExtractor implements SignalExtractor {
     this.name = `llm:${completer.name}`;
   }
 
-  async extract(item: RawSourceItem): Promise<ExtractedSignals> {
+  async extract(item: RawSourceItem, opts?: SignalExtractOptions): Promise<ExtractedSignals> {
     const userPrompt = [
       `SourceType: ${item.sourceType}`,
       item.title ? `Title: ${item.title}` : "",
       item.author ? `Author: ${item.author}` : "",
       `SourceRef: ${item.sourceRef}`,
+      opts?.extractTasks === false
+        ? 'TaskExtraction: DISABLED (this document is not in the task allowlist; you MUST return "tasks": []).'
+        : "",
       "",
       "Content:",
       item.text.slice(0, 16_000),
@@ -457,6 +465,12 @@ export interface IngestionPolicyConfig {
   wikiUpdates: WritePolicyMode;
   /** Minimum confidence to auto-supersede an old memory (below => conflict Inbox card). */
   supersedeConfidenceThreshold: number;
+  /**
+   * Default-Deny allowlist for extracting work tasks from `sourceType === "document"` (Wiki/Docs).
+   * Empty by default: only explicitly allowlisted documents (matching `sourceId`, `sourceRef`,
+   * `title`, or `metadata.slug` via substring or `*` glob) may generate candidate tasks.
+   */
+  documentTaskAllowlist: string[];
 }
 
 export const DEFAULT_INGESTION_POLICY: IngestionPolicyConfig = {
@@ -466,10 +480,14 @@ export const DEFAULT_INGESTION_POLICY: IngestionPolicyConfig = {
   autoTasks: "review_in_inbox",
   wikiUpdates: "auto_commit",
   supersedeConfidenceThreshold: 0.75,
+  documentTaskAllowlist: [],
 };
 
 export function parseIngestionPolicyYaml(rawYaml: string): IngestionPolicyConfig {
   const p = (YAML.parse(rawYaml) ?? {}) as Partial<IngestionPolicyConfig>;
+  const allowlist = Array.isArray(p.documentTaskAllowlist)
+    ? p.documentTaskAllowlist.map((s) => String(s ?? "").trim()).filter(Boolean)
+    : DEFAULT_INGESTION_POLICY.documentTaskAllowlist;
   return {
     manualCommands: p.manualCommands ?? DEFAULT_INGESTION_POLICY.manualCommands,
     autoFacts: p.autoFacts ?? DEFAULT_INGESTION_POLICY.autoFacts,
@@ -480,7 +498,41 @@ export function parseIngestionPolicyYaml(rawYaml: string): IngestionPolicyConfig
       typeof p.supersedeConfidenceThreshold === "number"
         ? p.supersedeConfidenceThreshold
         : DEFAULT_INGESTION_POLICY.supersedeConfidenceThreshold,
+    documentTaskAllowlist: allowlist,
   };
+}
+
+/**
+ * Checks whether a document (`sourceType === "document"`) is explicitly allowlisted for
+ * work-task extraction. Default-Deny when allowlist is empty.
+ */
+export function matchesDocumentTaskAllowlist(
+  item: Pick<RawSourceItem, "sourceId" | "sourceRef" | "title" | "metadata">,
+  allowlist: readonly string[]
+): boolean {
+  if (!allowlist || allowlist.length === 0) return false;
+  const candidates = [
+    item.sourceId,
+    item.sourceRef,
+    item.title,
+    typeof item.metadata?.slug === "string" ? item.metadata.slug : undefined,
+  ]
+    .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    .map((v) => v.trim());
+
+  for (const rawPattern of allowlist) {
+    const pattern = rawPattern.trim();
+    if (!pattern) continue;
+    if (pattern.includes("*")) {
+      const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+      const re = new RegExp(`^${escaped}$`, "i");
+      if (candidates.some((c) => re.test(c))) return true;
+    } else {
+      const needle = pattern.toLowerCase();
+      if (candidates.some((c) => c.toLowerCase().includes(needle))) return true;
+    }
+  }
+  return false;
 }
 
 export interface IngestionReport {
@@ -556,13 +608,19 @@ export class IngestionPipeline {
   }
 
   /** Fetches any supported URI/path via registered `SourceFetcher`s and runs `ingest()`. */
-  async ingestUri(uri: string, opts?: FetchSourceOptions): Promise<IngestionReport> {
+  async ingestUri(
+    uri: string,
+    opts?: FetchSourceOptions & { force?: boolean; allowDocumentTasks?: boolean }
+  ): Promise<IngestionReport> {
     const fetcher = this.fetchers.find((f) => f.canHandle(uri));
     if (!fetcher) {
       throw new Error(`No registered SourceFetcher can handle URI: ${uri}`);
     }
     const raw = await fetcher.fetch(uri, opts);
-    return this.ingest(raw);
+    return this.ingest(raw, {
+      force: opts?.force,
+      allowDocumentTasks: opts?.allowDocumentTasks,
+    });
   }
 
   /** Convenience entry point for Owner slash commands (`/remember /rule /todo /forget /ingest`). */
@@ -595,7 +653,7 @@ export class IngestionPipeline {
   /** Executes the 4-stage generic production pipeline on any `RawSourceItem`. */
   async ingest(
     item: RawSourceItem,
-    opts: { force?: boolean; extractorOverride?: SignalExtractor } = {}
+    opts: { force?: boolean; allowDocumentTasks?: boolean; extractorOverride?: SignalExtractor } = {}
   ): Promise<IngestionReport> {
     const t0 = Date.now();
     const ring: VisibilityRing = item.ring
@@ -633,9 +691,15 @@ export class IngestionPipeline {
 
     // ---- Stage 2: Extract Structured Signals ----
     const isManual = item.sourceType === "manual";
+    const allowTasks =
+      item.sourceType !== "document" ||
+      Boolean(opts.allowDocumentTasks) ||
+      matchesDocumentTaskAllowlist(item, this.policy.documentTaskAllowlist);
     const extractor =
       opts.extractorOverride ?? (isManual ? this.manualExtractor : this.opts.extractor);
-    const signals: ExtractedSignals = extractor ? await extractor.extract(item) : {};
+    const signals: ExtractedSignals = extractor
+      ? await extractor.extract(item, { extractTasks: allowTasks })
+      : {};
 
     // For raw document ingestion without an LLM extractor, still index the document cleanly into Wiki!
     if (
@@ -683,8 +747,9 @@ export class IngestionPipeline {
       await this.processMemoryCandidate(cand, item, targetRing, ring, isManual, writeMode, report);
     }
 
-    // 3B. Work Tasks (strictly respecting triaged_ignored & tombstones!)
-    for (const cand of signals.tasks ?? []) {
+    // 3B. Work Tasks (strictly respecting document allowlist, triaged_ignored & tombstones!)
+    const candidateTasks = allowTasks ? (signals.tasks ?? []) : [];
+    for (const cand of candidateTasks) {
       if (this.opts.tasks.isSourceIgnored(item.sourceRef)) continue;
       const writeMode: WritePolicyMode = isManual ? this.policy.manualCommands : this.policy.autoTasks;
       if (writeMode === "ignore") continue;
