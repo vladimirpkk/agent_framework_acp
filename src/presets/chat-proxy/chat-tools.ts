@@ -291,7 +291,7 @@ export function buildChatSessionTools(handlers: ChatToolHandlers): SessionTool[]
       definition: {
         name: "search_directory",
         description:
-          "Owner-only: search users (returns userId) and groups (returns chatId) across the directory by name/keyword, e.g. to find who to @mention or where to forward messages.",
+          "Search users (returns userId) and groups (returns chatId) across the directory by name/keyword, e.g. to find who to @mention or where to forward messages.",
         inputSchema: {
           type: "object",
           properties: {
@@ -319,7 +319,7 @@ export function buildChatSessionTools(handlers: ChatToolHandlers): SessionTool[]
       definition: {
         name: "forward_message",
         description:
-          "Owner-only: forward one or more messages (by message_ids) to another chat (`target_chat_id`) or user DM (`target_user_id`). Set `merge=true` to combine multiple messages into one merge-forward card.",
+          "Forward one or more messages (by message_ids) to another chat (`target_chat_id`) or user DM (`target_user_id`). Set `merge=true` to combine multiple messages into one merge-forward card.",
         inputSchema: {
           type: "object",
           properties: {

@@ -206,6 +206,50 @@ export class KernelStore {
     return row ? mapJobRow(row) : null;
   }
 
+  findActiveJobByKindAndTarget(kind: string, targetKey: string): KernelJobRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM kernel_jobs
+         WHERE kind = ? AND target_key = ? AND status = 'active'
+         ORDER BY updated_at_ms DESC LIMIT 1`
+      )
+      .get(kind, targetKey) as Record<string, unknown> | undefined;
+    return row ? mapJobRow(row) : null;
+  }
+
+  updateActiveJob(jobId: string, payload: Record<string, unknown>, runAtMs: number): boolean {
+    const res = this.db
+      .prepare(
+        `UPDATE kernel_jobs
+         SET payload_json = ?, run_at_ms = ?, updated_at_ms = ?
+         WHERE job_id = ? AND status = 'active'`
+      )
+      .run(JSON.stringify(payload), runAtMs, Date.now(), jobId);
+    return res.changes === 1;
+  }
+
+  cancelJobsByKindAndTarget(kind: string, targetKey: string, prefixMatch = false): number {
+    const now = Date.now();
+    if (prefixMatch) {
+      const res = this.db
+        .prepare(
+          `UPDATE kernel_jobs
+           SET status = 'completed', payload_json = '{}', lease_until_ms = 0, updated_at_ms = ?
+           WHERE kind = ? AND target_key LIKE ? AND status = 'active'`
+        )
+        .run(now, kind, `${targetKey}%`);
+      return Number(res.changes ?? 0);
+    }
+    const res = this.db
+      .prepare(
+        `UPDATE kernel_jobs
+         SET status = 'completed', payload_json = '{}', lease_until_ms = 0, updated_at_ms = ?
+         WHERE kind = ? AND target_key = ? AND status = 'active'`
+      )
+      .run(now, kind, targetKey);
+    return Number(res.changes ?? 0);
+  }
+
   claimDueJobs(leaseOwner: string, leaseMs: number, limit = 5, nowMs = Date.now()): KernelJobRecord[] {
     const candidates = this.db
       .prepare(

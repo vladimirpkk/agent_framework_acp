@@ -137,6 +137,8 @@ export interface TurnGrant {
   memoryScopes: MemoryScope[];
   browser: BrowserPolicy;
   activateTopicOnly: boolean;
+  /** Optional owner-absent delay in ms before dispatching an interactive reply (cancelled on OwnerYield or instant command). */
+  replyDelayMs?: number;
   /** True when produced by a `passiveRules` side-channel rule (always stealth, never direct_reply). */
   isPassive?: boolean;
   command?: string;

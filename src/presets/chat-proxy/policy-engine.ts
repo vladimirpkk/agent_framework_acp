@@ -34,6 +34,8 @@ export interface ModeDefaultSpec {
   ports: OutputPort[];
   memoryScopes?: MemoryScope[];
   browser?: BrowserPolicy;
+  /** Optional owner-absent delay in ms before auto-replying (0 or omitted => immediate). */
+  replyDelayMs?: number;
 }
 
 export interface RoutingRule {
@@ -58,6 +60,8 @@ export interface RoutingRule {
   memoryScopes?: MemoryScope[];
   browser?: BrowserPolicy;
   activateTopicOnly?: boolean;
+  /** Optional owner-absent delay in ms before auto-replying (0 or omitted => immediate). */
+  replyDelayMs?: number;
 }
 
 export interface PolicyConfig {
@@ -371,6 +375,7 @@ export class PolicyEngine {
           memoryScopes,
           browser,
           activateTopicOnly: Boolean(rule.activateTopicOnly),
+          replyDelayMs: rule.replyDelayMs ?? defaults.replyDelayMs,
           command: trig.command,
           strippedText: trig.strippedText,
         },
@@ -460,6 +465,7 @@ export class PolicyEngine {
     for (const entry of whereList) {
       if (entry === "*") return true;
       if (entry === "self" && isSelfChat) return true;
+      if (entry === "dm" && chatType === "p2p") return true;
       if (entry === chatId) return true;
       if (entry === chatType) return true;
       if (entry.startsWith("#")) {

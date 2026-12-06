@@ -15,7 +15,7 @@ import {
 } from "../../kernel/router.js";
 import type { SessionRuntime, SessionRuntimeSnapshot } from "../../kernel/session-runtime.js";
 import type { KernelJobRecord, SessionRecord } from "../../kernel/session-store.js";
-import type { AcpPastSessionSummary, SessionTool } from "../../kernel/types.js";
+import type { AcpPastSessionSummary, PermissionEvaluator, SessionTool } from "../../kernel/types.js";
 import { ChatProxyStore, type DraftOutboxRow, type DraftStatus } from "./chat-store.js";
 import {
   buildChatSessionTools,
@@ -64,6 +64,10 @@ export interface ChatProxyOrchestratorOptions {
   chatStore?: ChatProxyStore;
   ownerNotify?: OwnerNotifyPort;
   permissionBroker?: PermissionBroker;
+  /** Optional override factory for per-turn permission evaluation (e.g. `() => () => "auto_allow"` for skill-governed no-permission mode). */
+  permissionEvaluatorFactory?: (grant: TurnGrant) => PermissionEvaluator;
+  /** Allow non-owner internal interactive turns (with `direct_reply`) to use `search_directory` & `forward_message` on owner's behalf. Default false. */
+  allowPeerDirectoryAndForward?: boolean;
   escalationBroker?: HumanEscalationBroker;
   /** Optional semantic/keyword TurnRouter invoked ONLY for rules with `agent: "auto"`. */
   router?: TurnRouter;
@@ -221,8 +225,14 @@ export class ChatProxyOrchestrator {
     cancelledBufferedEvents: number;
     abortedTurns: number;
     supersededDrafts: number;
+    cancelledDelayedReplies: number;
   }> {
     const cancelledBufferedEvents = this.coalescer.cancelObservation(accountId, chatId, anchor);
+    const cancelledDelayedReplies = this.runtime.store.cancelJobsByKindAndTarget(
+      "delayed_interactive",
+      `${accountId}:${chatId}:`,
+      true
+    );
 
     const yieldScope = `${accountId}:${chatId}:${anchor}`;
     this.yieldedKeys.add(yieldScope);
@@ -251,6 +261,7 @@ export class ChatProxyOrchestrator {
       cancelledBufferedEvents,
       abortedTurns,
       supersededDrafts: superseded.length,
+      cancelledDelayedReplies,
     };
   }
 
@@ -543,6 +554,62 @@ export class ChatProxyOrchestrator {
       this.dedupeKeysByEvent.set(event, map);
     }
     map.set(scopeTag, dedupeKey);
+
+    const yieldScope = `${event.accountId}:${event.message.chatId}:${event.message.anchor}`;
+    if (!grant.isPassive && grant.executionMode === "interactive") {
+      // Fresh inbound message supersedes any stale OwnerYield from an earlier exchange
+      this.yieldedKeys.delete(yieldScope);
+
+      const delayMs = grant.replyDelayMs ?? 0;
+      if (delayMs > 0) {
+        const targetKey = yieldScope;
+        const runAtMs = Date.now() + delayMs;
+        const existing = this.runtime.store.findActiveJobByKindAndTarget(
+          "delayed_interactive",
+          targetKey
+        );
+        if (existing) {
+          const prevEvents = Array.isArray(existing.payload.events)
+            ? (existing.payload.events as InboundMessageEvent[])
+            : [];
+          this.runtime.store.updateActiveJob(
+            existing.jobId,
+            {
+              accountId: event.accountId,
+              chatId: event.message.chatId,
+              anchor: event.message.anchor,
+              principal,
+              grant,
+              events: [...prevEvents, event],
+            },
+            runAtMs
+          );
+        } else {
+          this.runtime.store.createJob({
+            kind: "delayed_interactive",
+            targetKey,
+            agent: grant.agent,
+            payload: {
+              accountId: event.accountId,
+              chatId: event.message.chatId,
+              anchor: event.message.anchor,
+              principal,
+              grant,
+              events: [event],
+            },
+            runAtMs,
+          });
+        }
+        return;
+      }
+
+      // Instant interactive turn (e.g. /g, /o, @mention) cancels any pending delayed auto-reply in this chat
+      this.runtime.store.cancelJobsByKindAndTarget(
+        "delayed_interactive",
+        `${event.accountId}:${event.message.chatId}:`,
+        true
+      );
+    }
 
     this.coalescer.enqueue(event, principal, grant);
   }
@@ -1017,7 +1084,9 @@ export class ChatProxyOrchestrator {
           }
         : undefined,
       onSearchDirectory:
-        batch.principal.isOwner && this.opts.gateway.searchDirectory
+        (batch.principal.isOwner ||
+          (this.opts.allowPeerDirectoryAndForward && !batch.principal.isExternalChat)) &&
+        this.opts.gateway.searchDirectory
           ? async (args) => {
               const results = await this.opts.gateway.searchDirectory!(args.query, args.limit);
               this.runtime.audit.recordAction({
@@ -1036,7 +1105,8 @@ export class ChatProxyOrchestrator {
             }
           : undefined,
       onForwardMessages:
-        batch.principal.isOwner &&
+        (batch.principal.isOwner ||
+          (this.opts.allowPeerDirectoryAndForward && !batch.principal.isExternalChat)) &&
         grant.allowedOutputPorts.includes("direct_reply") &&
         this.opts.gateway.forwardMessages
           ? async (args) => {
@@ -1101,10 +1171,9 @@ export class ChatProxyOrchestrator {
       this.opts.escalationBroker && grant.allowedOutputPorts.includes("whisper_owner")
         ? [createAskHumanTool(this.opts.escalationBroker)]
         : [];
-    const parentPermEvaluator = createChatPermissionEvaluator(
-      grant,
-      Boolean(this.opts.ownerNotify)
-    );
+    const parentPermEvaluator =
+      this.opts.permissionEvaluatorFactory?.(grant) ??
+      createChatPermissionEvaluator(grant, Boolean(this.opts.ownerNotify));
 
     const delegationTools: SessionTool[] = [];
     if (grant.delegateTargets?.length) {
@@ -1294,6 +1363,43 @@ export class ChatProxyOrchestrator {
   }
 
   private async executeScheduleJob(job: KernelJobRecord, leaseMs: number): Promise<void> {
+    if (job.kind === "delayed_interactive") {
+      const accountId =
+        typeof job.payload.accountId === "string" ? job.payload.accountId : "default";
+      const chatId = typeof job.payload.chatId === "string" ? job.payload.chatId : "";
+      const anchor = typeof job.payload.anchor === "string" ? job.payload.anchor : "main";
+      const events = Array.isArray(job.payload.events)
+        ? (job.payload.events as InboundMessageEvent[])
+        : [];
+      const principal = job.payload.principal as PersonalPrincipal | undefined;
+      const grant = job.payload.grant as TurnGrant | undefined;
+
+      // Mark completed up front so a delayed auto-reply can never fire twice
+      this.runtime.store.completeJob(job.jobId, job.fencingToken);
+
+      if (!chatId || !principal || !grant || events.length === 0) return;
+      const yieldScope = `${accountId}:${chatId}:${anchor}`;
+      if (this.yieldedKeys.has(yieldScope)) return;
+
+      // Re-evaluate latest event against current policy to honor hot-reloaded rules / revocations
+      const latestEvent = events[events.length - 1]!;
+      const freshEval = this.opts.policy.evaluate(latestEvent, {
+        topicPresence: this.chatStore.hasTopicPresence(accountId, chatId, anchor),
+      });
+      if (freshEval.grant.verdict !== "allow") return;
+
+      await this.executeCoalescedBatch({
+        bucketKey: `${accountId}:${chatId}:${anchor}`,
+        track: "interactive",
+        chatId,
+        anchor,
+        principal: freshEval.principal,
+        grant: freshEval.grant,
+        events,
+      });
+      return;
+    }
+
     const chatId =
       typeof job.payload.chatId === "string"
         ? job.payload.chatId
@@ -1486,7 +1592,9 @@ export class ChatProxyOrchestrator {
           events: [syntheticEvent],
         }),
         tools: [...tools, ...(this.opts.extraToolsProvider?.(grant) ?? [])],
-        permissionEvaluator: createChatPermissionEvaluator(grant, Boolean(this.opts.ownerNotify)),
+        permissionEvaluator:
+          this.opts.permissionEvaluatorFactory?.(grant) ??
+          createChatPermissionEvaluator(grant, Boolean(this.opts.ownerNotify)),
       });
       this.runtime.store.completeJob(job.jobId, job.fencingToken);
     } finally {

@@ -49,6 +49,7 @@ const ModeDefaultSchema = z.object({
   ports: z.array(OutputPortSchema).min(1),
   memoryScopes: z.array(MemoryScopeSchema).optional(),
   browser: BrowserPolicySchema.optional(),
+  replyDelayMs: z.number().int().min(0).optional(),
 });
 
 const RoutingRuleSchema = z.object({
@@ -73,6 +74,7 @@ const RoutingRuleSchema = z.object({
   memoryScopes: z.array(MemoryScopeSchema).optional(),
   browser: BrowserPolicySchema.optional(),
   activateTopicOnly: z.boolean().optional(),
+  replyDelayMs: z.number().int().min(0).optional(),
 });
 
 const PolicyConfigSchema = z.object({
