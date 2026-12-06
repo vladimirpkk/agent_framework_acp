@@ -450,4 +450,170 @@ describe("v0.4.1 Chat Proxy: @mentions, list_chat_members, owner-only search_dir
       store.close();
     }
   });
+
+  it("enforces topicPresenceThreadsOnly, keeps thread active after /g correction, and clears topicPresence on plain OwnerYield", async () => {
+    const store = new KernelStore(":memory:");
+    const sentTexts: string[] = [];
+    let runtime!: SessionRuntime;
+
+    const acp: AcpBackend = {
+      async ensureSession(args) {
+        return {
+          workerId: args.session.agent,
+          sessionKey: args.session.sessionKey,
+          sessionUuid: args.sessionUuid,
+          acpSessionId: `acp_${args.sessionUuid.slice(0, 8)}`,
+          resumed: false,
+          rebuilt: false,
+        };
+      },
+      async runTurn(input) {
+        await runtime.mcpHub.invokeTool(input.handle.sessionUuid, "send_message", {
+          text: `reply_${sentTexts.length + 1}`,
+        });
+        return { stopReason: "end_turn", assistantText: "ok", cancelled: false };
+      },
+      async shutdown() {},
+    };
+
+    let emit!: (e: GatewayEvent) => Promise<void>;
+    const gateway: ChannelGatewayPort = {
+      provider: "mock-lark",
+      async start(onEvent) {
+        emit = async (ev) => {
+          await onEvent(ev);
+        };
+      },
+      async stop() {},
+      async sendMessage(args) {
+        sentTexts.push(args.text);
+        return { delivered: true, msgId: `out_${sentTexts.length}` };
+      },
+    };
+
+    const policy = new PolicyEngine({
+      ownerIds: ["u_owner"],
+      scopes: { rd: ["g_rd"] },
+      modeDefaults: {
+        interactive: {
+          agent: "agy",
+          profile: "collab_ro",
+          stealth: false,
+          requireReply: false,
+          ports: ["direct_reply", "silent"],
+          memoryScopes: ["shared"],
+        },
+      },
+      rules: [
+        {
+          name: "owner_g",
+          who: ["owner"],
+          where: ["*"],
+          trigger: "command:/g",
+          mode: "interactive",
+          agent: "agy",
+          profile: "owner",
+          ports: ["direct_reply"],
+        },
+        {
+          name: "rd_mention_only",
+          who: ["*"],
+          where: ["#rd"],
+          trigger: "mention_only",
+          mode: "interactive",
+          agent: "agy",
+          profile: "collab_ro",
+          requireReply: false,
+          ports: ["direct_reply", "silent"],
+        },
+      ],
+    });
+
+    runtime = new SessionRuntime({ store, acp });
+    const completed: TurnSummary[] = [];
+    const orchestrator = new ChatProxyOrchestrator({
+      runtime,
+      gateway,
+      policy,
+      topicPresenceThreadsOnly: true,
+      coalescerConfig: { interactiveWindowMs: 10 },
+      onTurnSettled: (s) => completed.push(s),
+    });
+    await orchestrator.start();
+
+    const makeGroupMsg = (
+      seq: number,
+      anchor: string,
+      content: string,
+      opts: { isOwner?: boolean; atMe?: boolean } = {}
+    ): InboundMessageEvent => ({
+      type: "message.received",
+      seq,
+      traceId: `tr_${seq}`,
+      source: "live",
+      accountId: "acc1",
+      eventTimeMs: Date.now(),
+      message: {
+        msgId: `m_${seq}`,
+        chatId: "g_rd",
+        chatType: "group",
+        scope: anchor === "main" ? "chat" : "topic",
+        anchor,
+        msgType: "text",
+        content,
+      },
+      sender: {
+        id: opts.isOwner ? "u_owner" : "u_peer",
+        name: opts.isOwner ? "KK" : "Nick",
+        isSelfAccount: Boolean(opts.isOwner),
+        isBot: false,
+        isExternal: false,
+      },
+      conversation: { name: "COPA RD", isExternal: false, isSelfChat: false },
+      flags: { atMe: Boolean(opts.atMe), isGatewayEcho: false },
+    });
+
+    const waitTurns = async (expected: number) => {
+      for (let i = 0; i < 40 && completed.length < expected; i++) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    };
+
+    try {
+      // 1. Main lobby @mention replies, but MUST NOT set topicPresence on anchor="main"
+      await emit(makeGroupMsg(1, "main", "@KK 查下", { atMe: true }));
+      await waitTurns(1);
+      assert.equal(sentTexts.length, 1);
+      assert.equal(orchestrator.chatStore.hasTopicPresence("acc1", "g_rd", "main"), false);
+
+      // 2. Sub-thread @mention activates topicPresence on thread "t_100"
+      await emit(makeGroupMsg(2, "t_100", "@KK 帮查个 bug", { atMe: true }));
+      await waitTurns(2);
+      assert.equal(sentTexts.length, 2);
+      assert.equal(orchestrator.chatStore.hasTopicPresence("acc1", "g_rd", "t_100"), true);
+
+      // 3. Owner corrects AI via /g in "t_100" -> replies AND keeps topicPresence active!
+      await emit(makeGroupMsg(3, "t_100", "/g 漏测了空值 case，补一下", { isOwner: true }));
+      await waitTurns(3);
+      assert.equal(sentTexts.length, 3);
+      assert.equal(orchestrator.chatStore.hasTopicPresence("acc1", "g_rd", "t_100"), true);
+
+      // 4. Reviewer replies in "t_100" WITHOUT @KK -> STILL activates automatically!
+      await emit(makeGroupMsg(4, "t_100", "LGTM，补完可合", { atMe: false }));
+      await waitTurns(4);
+      assert.equal(sentTexts.length, 4);
+
+      // 5. Owner speaks PLAIN text (no /g) -> triggers OwnerYield and clears topicPresence!
+      await emit(makeGroupMsg(5, "t_100", "好的，我来亲自跟进", { isOwner: true }));
+      assert.equal(orchestrator.chatStore.hasTopicPresence("acc1", "g_rd", "t_100"), false);
+
+      // 6. Reviewer sends unmentioned follow-up -> IGNORED because Owner took over!
+      await emit(makeGroupMsg(6, "t_100", "收到", { atMe: false }));
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(sentTexts.length, 4);
+    } finally {
+      await orchestrator.stop();
+      store.close();
+    }
+  });
 });

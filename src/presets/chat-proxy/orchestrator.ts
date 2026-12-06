@@ -68,6 +68,8 @@ export interface ChatProxyOrchestratorOptions {
   permissionEvaluatorFactory?: (grant: TurnGrant) => PermissionEvaluator;
   /** Allow non-owner internal interactive turns (with `direct_reply`) to use `search_directory` & `forward_message` on owner's behalf. Default false. */
   allowPeerDirectoryAndForward?: boolean;
+  /** If true, only persist `topicPresence` on real sub-threads (`anchor !== "main"`), preventing main-lobby hijack. Default false. */
+  topicPresenceThreadsOnly?: boolean;
   escalationBroker?: HumanEscalationBroker;
   /** Optional semantic/keyword TurnRouter invoked ONLY for rules with `agent: "auto"`. */
   router?: TurnRouter;
@@ -236,6 +238,7 @@ export class ChatProxyOrchestrator {
 
     const yieldScope = `${accountId}:${chatId}:${anchor}`;
     this.yieldedKeys.add(yieldScope);
+    this.chatStore.setTopicPresence(accountId, chatId, anchor, false);
 
     const abortedTurns = this.runtime.cancelWhere((state) => {
       const m = state.session.metadata;
@@ -924,7 +927,10 @@ export class ChatProxyOrchestrator {
               mentions: msg.mentions ?? [],
             },
           });
-          if (grant.executionMode === "interactive") {
+          if (
+            grant.executionMode === "interactive" &&
+            (!this.opts.topicPresenceThreadsOnly || batch.anchor !== "main")
+          ) {
             this.chatStore.setTopicPresence(
               batch.principal.accountId,
               batch.chatId,
