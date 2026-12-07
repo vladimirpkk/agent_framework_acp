@@ -269,6 +269,15 @@ export class WikiStore {
     return rows.map(rowToPage);
   }
 
+  deletePage(slug: string): boolean {
+    const clean = slug.trim();
+    if (!clean) return false;
+    this.db.prepare("DELETE FROM wiki_fts WHERE page_slug = ?").run(clean);
+    this.db.prepare("DELETE FROM wiki_sections WHERE page_slug = ?").run(clean);
+    const res = this.db.prepare("DELETE FROM wiki_pages WHERE slug = ?").run(clean);
+    return Number(res.changes ?? 0) > 0;
+  }
+
   getPage(slug: string, scope: AccessScope): { page: WikiPage | null; sections: WikiSection[] } {
     const acl = buildRingWhereClause(scope);
     const pageRow = this.db
@@ -421,6 +430,18 @@ export class GitWikiVault {
   readRaw(slug: string): string | null {
     const fp = this.resolveSlugPath(slug);
     return fs.existsSync(fp) ? fs.readFileSync(fp, "utf8") : null;
+  }
+
+  deletePage(slug: string, store?: WikiStore): { deleted: boolean; filePath: string } {
+    const filePath = this.resolveSlugPath(slug);
+    let fileDeleted = false;
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+      fileDeleted = true;
+    }
+    const dbDeleted = store ? store.deletePage(slug) : false;
+    if (fileDeleted) this.commitChanges(`wiki(delete): ${slug}`);
+    return { deleted: fileDeleted || dbDeleted, filePath };
   }
 
   /** AI-compiled write: never overwrites `human_locked: true` pages and preserves inline locked blocks. */

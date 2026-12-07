@@ -106,6 +106,13 @@ export function createCognitiveAdminRoutes(opts: CognitiveAdminRoutesOptions): A
         });
         return true;
       }
+      if (method === "DELETE") {
+        const deleted = wikiVault
+          ? wikiVault.deletePage(slug, wiki).deleted
+          : wiki.deletePage(slug);
+        sendJson(deleted ? 200 : 404, { deleted, slug });
+        return true;
+      }
     }
 
     // ---- Block 2: Memories ----
