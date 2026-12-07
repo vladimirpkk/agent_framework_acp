@@ -353,6 +353,7 @@ const LLM_EXTRACTOR_SYSTEM_PROMPT = [
   "}",
   "Tasks rule: ONLY extract unfinished, concrete work tasks that explicitly require the Owner to take action (assigned to, requested of, or committed by the Owner). NEVER extract tasks owned by another person (e.g. 'Alice needs to ask Bob'), already-completed items, or casual questions.",
   'Context resolution rule: When the input includes [Recent Conversation Context] or [Quoted Message(s)] alongside [New Messages], use the context ONLY to resolve pronouns/references (e.g. "这个", "那个", "他", "上面说的") so extracted task titles and details are concrete and self-contained; NEVER extract unrelated older tasks that only appear in the context section.',
+  'Wiki vs Memory boundary: Technical architectures, database schemas, config paths, SOPs, and design specs belong in "wikiPage" ONLY — NEVER duplicate technical design paragraphs into "memories" as kind="fact". Reserve "memories" for concise 1-2 sentence personal/team notes (person_note ownership/aliases, Owner preferences, or brief verbal conclusions not in formal docs).',
   'Preferences rule: ONLY extract kind="preference" when the Owner states their own rule/preference; NEVER extract opinions from third-party articles/documents as kind="preference".',
   "If the input is casual chatter with no durable facts, rules, or real work tasks for the Owner, return {}.",
 ].join("\n");
@@ -473,6 +474,8 @@ export type WritePolicyMode = "auto_commit" | "review_in_inbox" | "ignore";
 export interface IngestionPolicyConfig {
   manualCommands: WritePolicyMode;
   autoFacts: WritePolicyMode;
+  /** Policy for `kind="fact"` memories extracted from `sourceType === "document"` (set `"ignore"` to keep tech specs in Wiki only). */
+  documentFactMemories: WritePolicyMode;
   autoPreferences: WritePolicyMode;
   autoTasks: WritePolicyMode;
   wikiUpdates: WritePolicyMode;
@@ -489,6 +492,7 @@ export interface IngestionPolicyConfig {
 export const DEFAULT_INGESTION_POLICY: IngestionPolicyConfig = {
   manualCommands: "auto_commit",
   autoFacts: "auto_commit",
+  documentFactMemories: "auto_commit",
   autoPreferences: "review_in_inbox",
   autoTasks: "review_in_inbox",
   wikiUpdates: "auto_commit",
@@ -504,6 +508,7 @@ export function parseIngestionPolicyYaml(rawYaml: string): IngestionPolicyConfig
   return {
     manualCommands: p.manualCommands ?? DEFAULT_INGESTION_POLICY.manualCommands,
     autoFacts: p.autoFacts ?? DEFAULT_INGESTION_POLICY.autoFacts,
+    documentFactMemories: p.documentFactMemories ?? DEFAULT_INGESTION_POLICY.documentFactMemories,
     autoPreferences: p.autoPreferences ?? DEFAULT_INGESTION_POLICY.autoPreferences,
     autoTasks: p.autoTasks ?? DEFAULT_INGESTION_POLICY.autoTasks,
     wikiUpdates: p.wikiUpdates ?? DEFAULT_INGESTION_POLICY.wikiUpdates,
@@ -556,10 +561,57 @@ export interface IngestionReport {
   memoriesSuperseded: Array<{ oldId: string; newId: string }>;
   memoriesRetracted: string[];
   tasksCreated: string[];
+  tasksUpdated?: string[];
   wikiUpdatedSlug?: string;
   wikiSkippedReason?: string;
   inboxCreated: string[];
   durationMs: number;
+}
+
+/** Extracts canonical doc tokens, MR numbers, and normalized URLs to match updates to the same work item. */
+export function extractCanonicalWorkEntities(text: string): Set<string> {
+  const out = new Set<string>();
+  if (!text) return out;
+  const docRe = /(?:wiki|docx|docs|sheets|base|minutes)\/([A-Za-z0-9_-]{10,})/gi;
+  let m: RegExpExecArray | null;
+  while ((m = docRe.exec(text)) !== null) {
+    out.add(`doc:${m[1]!.toLowerCase()}`);
+  }
+  const mrRe = /(?:merge_requests\/|pull\/|\bMR\s*!?\s*)(\d{2,})/gi;
+  while ((m = mrRe.exec(text)) !== null) {
+    out.add(`mr:${m[1]!}`);
+  }
+  const urlRe = /https?:\/\/[^\s<>()]+/gi;
+  while ((m = urlRe.exec(text)) !== null) {
+    const clean = m[0].replace(/[),.;!?。，]+$/, "").split(/[?#]/)[0]!.toLowerCase();
+    if (clean.length > 12) out.add(`url:${clean}`);
+  }
+  return out;
+}
+
+function tokenizeForWorkSimilarity(text: string): Set<string> {
+  const out = new Set<string>();
+  const lower = text.toLowerCase();
+  const words = lower.match(/[a-z0-9_]{2,}/g) ?? [];
+  for (const w of words) out.add(w);
+  const cjkSeqs = lower.match(/[\u4e00-\u9fff]{2,}/g) ?? [];
+  for (const seq of cjkSeqs) {
+    for (let i = 0; i < seq.length - 1; i++) {
+      out.add(seq.slice(i, i + 2));
+    }
+  }
+  return out;
+}
+
+export function computeWorkTextDice(a: string, b: string): number {
+  const sa = tokenizeForWorkSimilarity(a);
+  const sb = tokenizeForWorkSimilarity(b);
+  if (sa.size === 0 || sb.size === 0) return 0;
+  let overlap = 0;
+  for (const t of sa) {
+    if (sb.has(t)) overlap += 1;
+  }
+  return (2 * overlap) / (sa.size + sb.size);
 }
 
 export interface IngestionPipelineOptions {
@@ -680,6 +732,7 @@ export class IngestionPipeline {
       memoriesSuperseded: [],
       memoriesRetracted: [],
       tasksCreated: [],
+      tasksUpdated: [],
       inboxCreated: [],
       durationMs: 0,
     };
@@ -752,19 +805,29 @@ export class IngestionPipeline {
       // Third-party documents/articles must NEVER propose personal agent behavior rules (`preference`).
       // Behavior rules should only come from manual `/rule`, feedback diffs, or live conversation.
       if (item.sourceType === "document" && cand.kind === "preference") continue;
+      // Respect documentFactMemories policy so technical specs stay in Wiki instead of spamming Memory conflicts.
+      if (
+        item.sourceType === "document" &&
+        cand.kind === "fact" &&
+        this.policy.documentFactMemories === "ignore"
+      ) {
+        continue;
+      }
 
       const targetRing = cand.ringOverride ?? ring;
       const writeMode: WritePolicyMode = isManual
         ? this.policy.manualCommands
         : cand.kind === "preference"
           ? this.policy.autoPreferences
-          : this.policy.autoFacts;
+          : item.sourceType === "document" && cand.kind === "fact"
+            ? this.policy.documentFactMemories
+            : this.policy.autoFacts;
       if (writeMode === "ignore") continue;
 
       await this.processMemoryCandidate(cand, item, targetRing, ring, isManual, writeMode, report);
     }
 
-    // 3B. Work Tasks (strictly respecting document allowlist, triaged_ignored & tombstones!)
+    // 3B. Work Tasks (strictly respecting document allowlist, triaged_ignored, tombstones & Task Reconcile!)
     const candidateTasks = allowTasks ? (signals.tasks ?? []) : [];
     for (const cand of candidateTasks) {
       if (this.opts.tasks.isSourceIgnored(item.sourceRef)) continue;
@@ -775,6 +838,16 @@ export class IngestionPipeline {
         const todoJudge = await this.decisionEngine.detectTodo(`${cand.title} ${cand.detail ?? ""}`);
         if (!todoJudge.isTodo) continue;
         if (!cand.priority) cand.priority = todoJudge.priority;
+
+        // Task Reconcile: merge progress into existing active Task or pending Inbox card instead of duplicating!
+        const reconciled = await this.reconcileTaskCandidate(cand, item);
+        if (reconciled.action === "updated_task") {
+          report.tasksUpdated?.push(reconciled.taskId);
+          continue;
+        }
+        if (reconciled.action === "updated_pending_inbox") {
+          continue;
+        }
       }
 
       if (writeMode === "review_in_inbox") {
@@ -875,6 +948,114 @@ export class IngestionPipeline {
     });
 
     return report;
+  }
+
+  private async isSameWorkTopic(
+    candText: string,
+    candEntities: Set<string>,
+    existingText: string,
+    sameChat: boolean
+  ): Promise<boolean> {
+    if (candEntities.size > 0) {
+      const existingEntities = extractCanonicalWorkEntities(existingText);
+      for (const e of candEntities) {
+        if (existingEntities.has(e)) return true;
+      }
+    }
+    const dice = computeWorkTextDice(candText, existingText);
+    if (sameChat && dice >= 0.42) return true;
+    if (sameChat && dice >= 0.2) {
+      try {
+        const rec = await this.decisionEngine.classifyReconciliation(candText, [
+          { id: "existing", content: existingText },
+        ]);
+        if (rec.action === "NOOP" || rec.action === "SUPERSEDE") {
+          return true;
+        }
+      } catch {
+        // Fallback cleanly to lexical match
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Reconciles a candidate work task against existing active Tasks and pending `approve_task` Inbox items:
+   * - If an active Task matches the same work topic/doc/MR -> append progress into its `runLog` & enrich `detail`.
+   * - If a pending Inbox approval card matches -> enrich the pending card in place without emitting a duplicate.
+   */
+  private async reconcileTaskCandidate(
+    cand: ExtractedTaskCandidate,
+    item: RawSourceItem
+  ): Promise<
+    | { action: "none" }
+    | { action: "updated_task"; taskId: string }
+    | { action: "updated_pending_inbox"; inboxId: string }
+  > {
+    const candText = `${cand.title} ${cand.detail ?? ""}`.trim();
+    const candEntities = extractCanonicalWorkEntities(candText);
+
+    // 1. Check active Tasks first -> 1 work item = 1 Task with appended progress timeline!
+    const activeTasks = this.opts.tasks.listActiveInternal({ limit: 60 });
+    for (const task of activeTasks) {
+      const existingText = `${task.title} ${task.detail}`.trim();
+      const sameChat = Boolean(item.chatId && task.chatId && item.chatId === task.chatId);
+      if (await this.isSameWorkTopic(candText, candEntities, existingText, sameChat)) {
+        const progressNote = `[${item.sourceRef}] ${cand.title}${cand.detail ? `：${cand.detail}` : ""}`;
+        const nextDetail =
+          cand.detail && !task.detail.includes(cand.detail.slice(0, 40))
+            ? `${task.detail ? `${task.detail}\n` : ""}进展补充 (${item.sourceRef}): ${cand.detail}`
+            : task.detail;
+        this.opts.tasks.update(task.id, {
+          detail: nextDetail,
+          logEntry: {
+            event: "progress_update",
+            detail: progressNote.slice(0, 500),
+          },
+        });
+        return { action: "updated_task", taskId: task.id };
+      }
+    }
+
+    // 2. Check pending `approve_task` Inbox cards -> enrich in place instead of spamming a 2nd card!
+    const pendingItems = this.opts.inbox.listPendingInternal({ kind: "ask_decision", limit: 60 });
+    for (const inb of pendingItems) {
+      if (inb.payload?.ingestionAction !== "approve_task") continue;
+      const existingCand = inb.payload?.candidate as ExtractedTaskCandidate | undefined;
+      const existingText = [
+        inb.title.replace(/^确认是否记入工作待办：/, ""),
+        inb.summary,
+        existingCand?.title ?? "",
+        existingCand?.detail ?? "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+      const sameChat = Boolean(item.chatId && inb.chatId && item.chatId === inb.chatId);
+      if (await this.isSameWorkTopic(candText, candEntities, existingText, sameChat)) {
+        const prevDetail = existingCand?.detail ?? "";
+        const nextDetail =
+          cand.detail && !prevDetail.includes(cand.detail.slice(0, 40))
+            ? [prevDetail, `后续补充 (${item.sourceRef}): ${cand.detail}`].filter(Boolean).join("\n")
+            : prevDetail;
+        const nextSummary =
+          cand.detail && !inb.summary.includes(cand.detail.slice(0, 40))
+            ? `${inb.summary}\n后续进展 (${item.sourceRef}): ${cand.detail}`
+            : inb.summary;
+        this.opts.inbox.updatePending(inb.id, {
+          summary: nextSummary,
+          payload: {
+            ...inb.payload,
+            candidate: {
+              ...(existingCand ?? cand),
+              detail: nextDetail || cand.detail,
+            },
+          },
+        });
+        return { action: "updated_pending_inbox", inboxId: inb.id };
+      }
+    }
+
+    return { action: "none" };
   }
 
   private async processMemoryCandidate(

@@ -243,6 +243,7 @@ export class TaskStore {
       priority?: TaskPriority;
       executor?: TaskExecutor;
       strategy?: string;
+      detail?: string;
       artifactsMerge?: Record<string, unknown>;
       logEntry?: Omit<TaskRunEntry, "tsMs">;
       closeReason?: string;
@@ -263,7 +264,7 @@ export class TaskStore {
       .prepare(
         `
         UPDATE tasks
-        SET status = ?, priority = ?, executor = ?, strategy = ?,
+        SET status = ?, priority = ?, executor = ?, strategy = ?, detail = ?,
             artifacts_json = ?, run_log_json = ?, updated_at_ms = ?, closed_at_ms = ?
         WHERE id = ?
         `
@@ -273,6 +274,7 @@ export class TaskStore {
         patch.priority ?? cur.priority,
         patch.executor ?? cur.executor,
         patch.strategy ?? cur.strategy ?? null,
+        patch.detail ?? cur.detail,
         JSON.stringify(artifacts),
         JSON.stringify(runLog),
         now,
@@ -310,6 +312,35 @@ export class TaskStore {
         `
       )
       .all(threadRef.trim()) as Array<Record<string, unknown>>;
+    return rows.map(rowToTask);
+  }
+
+  /** Internal helper for task reconciliation & progress logging (optionally scoped to one chatId). */
+  listActiveInternal(filter: { chatId?: string; limit?: number } = {}): TaskRecord[] {
+    const limit = Math.max(1, Math.min(200, filter.limit ?? 50));
+    if (filter.chatId) {
+      const rows = this.db
+        .prepare(
+          `
+          SELECT * FROM tasks
+          WHERE chat_id = ? AND status NOT IN ('done', 'cancelled')
+          ORDER BY updated_at_ms DESC
+          LIMIT ?
+          `
+        )
+        .all(filter.chatId, limit) as Array<Record<string, unknown>>;
+      return rows.map(rowToTask);
+    }
+    const rows = this.db
+      .prepare(
+        `
+        SELECT * FROM tasks
+        WHERE status NOT IN ('done', 'cancelled')
+        ORDER BY updated_at_ms DESC
+        LIMIT ?
+        `
+      )
+      .all(limit) as Array<Record<string, unknown>>;
     return rows.map(rowToTask);
   }
 

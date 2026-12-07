@@ -424,3 +424,141 @@ documentTaskAllowlist:
     await runtime.stop();
   }
 });
+
+test("v0.7.4 Task Reconcile merges duplicate pending Inbox cards & appends progress to active Tasks, and documentFactMemories=ignore keeps tech specs in Wiki", async () => {
+  const acp = new CapturingMockAcpBackend();
+  const runtime = new SessionRuntime({ acp, lanes: { ingest: 1 } });
+  const db = runtime.store.getDatabase();
+  const wiki = new WikiStore(db);
+  const memories = new MemoryStore(db);
+  const tasks = new TaskStore(db);
+  const inbox = new InboxStore(db);
+  const extractor = new LlmSignalExtractor(
+    new AcpTextCompleter({ runtime, workerId: "codex-extractor", lane: "ingest" })
+  );
+
+  const policy = parseIngestionPolicyYaml(`
+manualCommands: auto_commit
+autoFacts: auto_commit
+documentFactMemories: ignore
+autoPreferences: review_in_inbox
+autoTasks: review_in_inbox
+wikiUpdates: auto_commit
+documentTaskAllowlist: []
+`);
+
+  const ingestion = new IngestionPipeline({
+    db,
+    wiki,
+    memories,
+    tasks,
+    inbox,
+    extractor,
+    policy,
+  });
+
+  try {
+    // 1. Document with documentFactMemories: ignore -> Wiki + person_note saved, tech fact skipped!
+    acp.replyText = JSON.stringify({
+      memories: [
+        { kind: "fact", subject: "TCC", content: "功能上线后通过 TCC 控制权限开关" },
+        { kind: "person_note", subject: "Alice", content: "Alice 负责审核模块研发" },
+      ],
+      wikiPage: {
+        slug: "topics/tcc-design",
+        title: "TCC 权限开关方案",
+        summary: "技术方案",
+        body: "## 方案\n通过 TCC 控制开关。",
+      },
+    });
+    const docRes = await ingestion.ingest({
+      sourceType: "document",
+      sourceId: "doc:tech-spec-1",
+      sourceRef: "https://example.com/docx/TechSpec001",
+      title: "TCC 权限开关技术方案",
+      ring: "owner_private",
+      text: "技术方案正文：通过 TCC 控制权限开关，Alice 负责审核模块研发。",
+    });
+    assert.equal(docRes.wikiUpdatedSlug, "topics/tcc-design");
+    assert.equal(docRes.memoriesAdded.length, 1);
+
+    // 2. First conversation message creates 1 pending Inbox approval card
+    acp.replyText = JSON.stringify({
+      tasks: [
+        {
+          title: "请跟进更新泰国中小企业费用减免排查文档",
+          detail: "需要补充根因和修复方案。文档：https://example.com/wiki/WikiToken123456 MR 988",
+          category: "general",
+          priority: "p1",
+        },
+      ],
+    });
+    const r1 = await ingestion.ingest({
+      sourceType: "conversation",
+      sourceId: "chat:dm1:m1",
+      sourceRef: "msg:dm1:m1",
+      chatId: "dm1",
+      ring: "chat_local:dm1",
+      text: "请帮我更新下排查文档的根因和修复方案",
+    });
+    assert.equal(r1.inboxCreated.length, 1);
+
+    // 3. Follow-up message rephrases title ("SME" vs "中小企业") but shares wiki token + MR 988 -> MUST merge into existing pending Inbox card!
+    acp.replyText = JSON.stringify({
+      tasks: [
+        {
+          title: "跟进补充泰国 SME 费用减免根因与修复方案",
+          detail: "请跟进核对 MR 988 回归结果并补充说明。文档：https://example.com/wiki/WikiToken123456",
+          category: "general",
+          priority: "p1",
+        },
+      ],
+    });
+    const r2 = await ingestion.ingest({
+      sourceType: "conversation",
+      sourceId: "chat:dm1:m2",
+      sourceRef: "msg:dm1:m2",
+      chatId: "dm1",
+      ring: "chat_local:dm1",
+      text: "顺便核对一下 MR 988 回归结果写进文档",
+    });
+    assert.equal(r2.inboxCreated.length, 0);
+    const pendingAfterR2 = inbox.listPendingInternal({ chatId: "dm1" });
+    assert.equal(pendingAfterR2.length, 1);
+    assert.match(pendingAfterR2[0]!.summary, /核对 MR 988 回归结果/);
+
+    // 4. Approve the pending card -> creates 1 active Task; subsequent update appends to task.runLog!
+    await inbox.resolve(pendingAfterR2[0]!.id, { chosenOptionId: "approve_task", respondedBy: "owner" });
+    const activeTasks = tasks.listActiveInternal({ chatId: "dm1" });
+    assert.equal(activeTasks.length, 1);
+
+    acp.replyText = JSON.stringify({
+      tasks: [
+        {
+          title: "请跟进复核泰国 SME 文档并确认发布",
+          detail: "请跟进最终复核文档 https://example.com/wiki/WikiToken123456",
+          category: "general",
+          priority: "p1",
+        },
+      ],
+    });
+    const r3 = await ingestion.ingest({
+      sourceType: "conversation",
+      sourceId: "chat:dm1:m3",
+      sourceRef: "msg:dm1:m3",
+      chatId: "dm1",
+      ring: "chat_local:dm1",
+      text: "请最终复核一下文档内容",
+    });
+    assert.equal(r3.inboxCreated.length, 0);
+    assert.equal(r3.tasksCreated.length, 0);
+    assert.deepEqual(r3.tasksUpdated, [activeTasks[0]!.id]);
+    const updatedTask = tasks.getByIdInternal(activeTasks[0]!.id)!;
+    assert.ok(
+      updatedTask.runLog.some((e) => e.event === "progress_update" && e.detail.includes("msg:dm1:m3")),
+      "Expected progress_update entry in task.runLog"
+    );
+  } finally {
+    await runtime.stop();
+  }
+});

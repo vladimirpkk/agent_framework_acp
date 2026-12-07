@@ -186,6 +186,51 @@ export class InboxStore {
     return this.getUnchecked(id);
   }
 
+  /** Enriches a pending Inbox item in place (e.g. merging duplicate task progress without re-notifying). */
+  updatePending(
+    id: string,
+    patch: { title?: string; summary?: string; payload?: Record<string, unknown> }
+  ): InboxItem | null {
+    const cur = this.getUnchecked(id);
+    if (!cur || cur.status !== "pending") return null;
+    this.db
+      .prepare(
+        `
+        UPDATE inbox_items
+        SET title = ?, summary = ?, payload_json = ?
+        WHERE id = ? AND status = 'pending'
+        `
+      )
+      .run(
+        patch.title ?? cur.title,
+        patch.summary ?? cur.summary,
+        JSON.stringify(patch.payload ?? cur.payload),
+        id
+      );
+    return this.getUnchecked(id);
+  }
+
+  /** Internal helper listing pending Inbox items for deduplication/reconciliation. */
+  listPendingInternal(filter: { chatId?: string; kind?: InboxKind; limit?: number } = {}): InboxItem[] {
+    const clauses: string[] = ["status = 'pending'"];
+    const params: (string | number)[] = [];
+    if (filter.chatId) {
+      clauses.push("chat_id = ?");
+      params.push(filter.chatId);
+    }
+    if (filter.kind) {
+      clauses.push("kind = ?");
+      params.push(filter.kind);
+    }
+    const limit = Math.max(1, Math.min(200, filter.limit ?? 50));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM inbox_items WHERE ${clauses.join(" AND ")} ORDER BY created_at_ms DESC LIMIT ?`
+      )
+      .all(...params, limit) as Array<Record<string, unknown>>;
+    return rows.map(rowToInbox);
+  }
+
   get(id: string, scope: AccessScope): InboxItem | null {
     const acl = buildRingWhereClause(scope);
     const row = this.db

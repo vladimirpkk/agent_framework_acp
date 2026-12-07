@@ -43,6 +43,9 @@ import {
   type TurnSummary,
 } from "./types.js";
 
+const UPSTREAM_TRANSPORT_ERROR_RE =
+  /FAILED_PRECONDITION\s*\(code\s*400\)|User location is not supported for the API use|transport error\s*\([^)]*HTTP\s*(?:400|429|502|503)\)/i;
+
 /**
  * Pre-policy interceptor hook (e.g. `/kk` urgent buzz or custom fast commands).
  * Return `true` to consume the message immediately (skipping PolicyEngine & LLM).
@@ -1316,8 +1319,20 @@ export class ChatProxyOrchestrator {
             ledgerNotes,
           });
         },
-        afterAcpTurn: async () => {
+        afterAcpTurn: async (_ctx, firstRes) => {
           const stats = outputCtrl.getStats();
+          if (
+            UPSTREAM_TRANSPORT_ERROR_RE.test(firstRes.assistantText ?? "") &&
+            stats.sentCount === 0 &&
+            !stats.deliveryUncertain &&
+            this.opts.policy.getPolicyRevision() === grant.policyRevision
+          ) {
+            await new Promise((r) => setTimeout(r, 1500));
+            return {
+              retryInstruction:
+                "TRANSIENT_UPSTREAM_RETRY: The previous model step hit a transient upstream transport/location error before completing. Please resume cleanly and complete the request.",
+            };
+          }
           if (
             grant.requireReply &&
             stats.sentCount === 0 &&
@@ -1370,6 +1385,35 @@ export class ChatProxyOrchestrator {
     }
 
     const finalStats = outputCtrl.getStats();
+    const upstreamErrText = UPSTREAM_TRANSPORT_ERROR_RE.test(execResult.assistantText ?? "")
+      ? (execResult.assistantText ?? "").trim().slice(0, 260)
+      : undefined;
+    if (
+      (upstreamErrText || (isError && !wasCancelled && !policyStale)) &&
+      grant.executionMode === "interactive" &&
+      this.opts.ownerNotify
+    ) {
+      const chatLabel = batch.events[0]?.conversation.name ?? batch.chatId;
+      const errDetail = upstreamErrText ?? execResult.error ?? "unknown_turn_error";
+      const sentNote =
+        finalStats.sentCount > 0
+          ? `已发出 ${finalStats.sentCount} 条回复，但后续收尾步骤（如建待办/发审批卡）可能被中断`
+          : "本轮尚未发出任何群/私聊回复（已自动重试 1 次仍失败）";
+      void this.opts.ownerNotify
+        .notify({
+          kind: "alert",
+          title: `模型上游异常提醒（${chatLabel}）`,
+          body: [
+            `会话: ${chatLabel} (${batch.chatId} / anchor=${batch.anchor})`,
+            `Worker: ${grant.agent}`,
+            `状态: ${sentNote}`,
+            `错误: ${errDetail}`,
+          ].join("\n"),
+          traceId,
+        })
+        .catch(() => {});
+    }
+
     const summary: TurnSummary = {
       traceId,
       sessionKey,

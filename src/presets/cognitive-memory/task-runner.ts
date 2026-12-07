@@ -45,6 +45,7 @@ export interface TaskFeasibilityAssessor {
 
 export type TaskStepOutcome =
   | { kind: "completed"; summary?: string; artifacts?: Record<string, unknown> }
+  | { kind: "cancelled"; reason?: string; artifacts?: Record<string, unknown> }
   | { kind: "waiting_external"; waitReason: string; artifacts?: Record<string, unknown> }
   | {
       kind: "waiting_inbox";
@@ -121,20 +122,35 @@ export const ASK_OWNER_STRATEGY: TaskExecutionStrategy = {
         title: `请确认任务执行方式：${task.title}`,
         summary: task.detail || `分类: ${task.category}，优先级: ${task.priority.toUpperCase()}`,
         options: [
-          { id: "agent", label: "交给 Agent 处理" },
-          { id: "human_only", label: "我自己处理" },
+          { id: "agent_workflow", label: "🤖 批准 Agent 开发提 MR" },
+          { id: "human_only", label: "👀 我自己处理" },
+          { id: "cancel_task", label: "关闭忽略" },
         ],
       },
     };
   },
   async onEvent(_task, event) {
     const chosen = String(event.payload?.chosenOptionId ?? "");
-    if (chosen === "human_only") {
+    if (chosen === "cancel_task" || chosen === "dismiss") {
+      return {
+        kind: "cancelled",
+        reason: "owner_dismissed_task",
+      };
+    }
+    if (chosen === "human_only" || chosen === "takeover") {
       return {
         kind: "handoff",
         targetStrategy: "human_only",
         targetExecutor: "human",
         reason: "owner_selected_human_only",
+      };
+    }
+    if (chosen === "agent" || chosen === "agent_workflow") {
+      return {
+        kind: "handoff",
+        targetStrategy: "agent_workflow",
+        targetExecutor: "agent",
+        reason: "owner_approved_agent_workflow",
       };
     }
     if (chosen) {
@@ -384,6 +400,16 @@ export class TaskRunner {
         artifactsMerge: outcome.artifacts,
         closeReason: outcome.summary ?? "completed",
         logEntry: { event: "completed", strategy: strategyName, detail: outcome.summary ?? "done" },
+      });
+      return null;
+    }
+
+    if (outcome.kind === "cancelled") {
+      this.opts.tasks.update(taskId, {
+        status: "cancelled",
+        artifactsMerge: outcome.artifacts,
+        closeReason: outcome.reason ?? "cancelled",
+        logEntry: { event: "cancelled", strategy: strategyName, detail: outcome.reason ?? "cancelled" },
       });
       return null;
     }
