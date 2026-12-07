@@ -931,4 +931,203 @@ describe("v0.4.1 Chat Proxy: @mentions, list_chat_members, owner-only search_dir
       store.close();
     }
   });
+
+  it("lets owner self-@mention continue work inside a topic without triggering OwnerYield, while plain owner speech still yields", async () => {
+    const sentMessages: OutboundMessage[] = [];
+    const seenAgents: string[] = [];
+    let emit!: (ev: GatewayEvent) => Promise<void>;
+
+    const gateway: ChannelGatewayPort = {
+      provider: "mock-lark",
+      async start(cb) {
+        emit = async (ev) => {
+          await cb(ev);
+        };
+      },
+      async stop() {},
+      async sendMessage(msg) {
+        sentMessages.push(msg);
+        return { delivered: true, msgId: `out_${sentMessages.length}` };
+      },
+    };
+
+    const store = new KernelStore(":memory:");
+    let runtime!: SessionRuntime;
+    const acp: AcpBackend = {
+      async ensureSession(args) {
+        return {
+          workerId: args.session.agent,
+          sessionKey: args.session.sessionKey,
+          sessionUuid: args.sessionUuid,
+          acpSessionId: `acp_${args.session.agent}_${args.sessionUuid.slice(0, 6)}`,
+          resumed: false,
+          rebuilt: false,
+        };
+      },
+      async runTurn(input) {
+        seenAgents.push(input.handle.workerId);
+        await runtime.mcpHub.invokeTool(input.handle.sessionUuid, "send_message", {
+          text: `reply from ${input.handle.workerId}`,
+        });
+        return { stopReason: "end_turn", assistantText: "ok", cancelled: false };
+      },
+      async shutdown() {},
+    };
+
+    const policy = new PolicyEngine({
+      ownerIds: ["u_owner"],
+      modeDefaults: {
+        interactive: {
+          agent: "agy",
+          profile: "collab_ro",
+          stealth: false,
+          requireReply: false,
+          ports: ["direct_reply"],
+          memoryScopes: ["shared"],
+        },
+      },
+      rules: [
+        {
+          name: "owner_cmd_codex",
+          who: ["owner"],
+          where: ["*"],
+          trigger: "command:/o",
+          mode: "interactive",
+          agent: "codex",
+          profile: "owner",
+          ports: ["direct_reply"],
+        },
+        {
+          name: "owner_self_mention",
+          who: ["owner"],
+          where: ["group", "topic_group"],
+          trigger: "mention",
+          mode: "interactive",
+          agent: "agy",
+          profile: "owner",
+          ports: ["direct_reply"],
+        },
+        {
+          name: "group_mention_only",
+          who: ["*"],
+          where: ["chat_rd"],
+          trigger: "mention_only",
+          mode: "interactive",
+          agent: "agy",
+          profile: "collab_ro",
+          ports: ["direct_reply"],
+        },
+      ],
+    });
+
+    runtime = new SessionRuntime({ store, acp });
+    const completed: TurnSummary[] = [];
+    const orchestrator = new ChatProxyOrchestrator({
+      runtime,
+      gateway,
+      policy,
+      topicPresenceThreadsOnly: true,
+      coalescerConfig: { interactiveWindowMs: 10 },
+      onTurnSettled: (s) => completed.push(s),
+    });
+
+    await orchestrator.start();
+    try {
+      const waitUntil = async (fn: () => boolean) => {
+        for (let i = 0; i < 100; i++) {
+          if (fn()) return;
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        throw new Error("Timed out waiting for condition");
+      };
+
+      // Pre-activate topicPresence on topic_77
+      orchestrator.chatStore.setTopicPresence("acc1", "chat_rd", "topic_77", true);
+
+      // 1. Owner @mentions themselves in topic_77 -> MUST NOT OwnerYield, MUST keep topicPresence, runs agy!
+      await emit({
+        type: "message.received",
+        seq: 1,
+        traceId: "tr_self_at_1",
+        source: "live",
+        accountId: "acc1",
+        eventTimeMs: Date.now(),
+        message: {
+          msgId: "m_1",
+          chatId: "chat_rd",
+          chatType: "group",
+          scope: "topic",
+          anchor: "topic_77",
+          rootId: "topic_77",
+          msgType: "text",
+          content: "@Owner 继续按这个方案改一下",
+        },
+        sender: { id: "u_owner", name: "Owner", isSelfAccount: true, isBot: false, isExternal: false },
+        conversation: { name: "RD Group", isExternal: false, isSelfChat: false },
+        flags: { atMe: true, isGatewayEcho: false },
+      });
+      await waitUntil(() => completed.length >= 1);
+      assert.deepEqual(seenAgents, ["agy"]);
+      assert.equal(orchestrator.chatStore.hasTopicPresence("acc1", "chat_rd", "topic_77"), true);
+
+      // 2. Owner @mentions themselves with /o -> routes to codex without OwnerYield!
+      await emit({
+        type: "message.received",
+        seq: 2,
+        traceId: "tr_self_at_2",
+        source: "live",
+        accountId: "acc1",
+        eventTimeMs: Date.now(),
+        message: {
+          msgId: "m_2",
+          chatId: "chat_rd",
+          chatType: "group",
+          scope: "topic",
+          anchor: "topic_77",
+          rootId: "topic_77",
+          msgType: "text",
+          content: "@Owner /o 用 codex 复核单测",
+        },
+        sender: { id: "u_owner", name: "Owner", isSelfAccount: true, isBot: false, isExternal: false },
+        conversation: { name: "RD Group", isExternal: false, isSelfChat: false },
+        flags: { atMe: true, isGatewayEcho: false },
+      });
+      await waitUntil(() => completed.length >= 2);
+      assert.deepEqual(seenAgents, ["agy", "codex"]);
+      assert.equal(orchestrator.chatStore.hasTopicPresence("acc1", "chat_rd", "topic_77"), true);
+
+      // 3. Owner speaks normally WITHOUT @self and WITHOUT /g or /o -> MUST OwnerYield and clear topicPresence!
+      await emit({
+        type: "message.received",
+        seq: 3,
+        traceId: "tr_owner_plain_3",
+        source: "live",
+        accountId: "acc1",
+        eventTimeMs: Date.now(),
+        message: {
+          msgId: "m_3",
+          chatId: "chat_rd",
+          chatType: "group",
+          scope: "topic",
+          anchor: "topic_77",
+          rootId: "topic_77",
+          msgType: "text",
+          content: "我来自己接手看下",
+        },
+        sender: { id: "u_owner", name: "Owner", isSelfAccount: true, isBot: false, isExternal: false },
+        conversation: { name: "RD Group", isExternal: false, isSelfChat: false },
+        flags: { atMe: false, isGatewayEcho: false },
+      });
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(completed.length, 2, "Plain owner speech must not trigger a new turn");
+      assert.equal(
+        orchestrator.chatStore.hasTopicPresence("acc1", "chat_rd", "topic_77"),
+        false,
+        "Plain owner speech must trigger OwnerYield and clear topicPresence"
+      );
+    } finally {
+      await orchestrator.stop();
+      store.close();
+    }
+  });
 });

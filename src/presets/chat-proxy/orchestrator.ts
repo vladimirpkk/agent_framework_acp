@@ -506,10 +506,13 @@ export class ChatProxyOrchestrator {
       }
     }
 
-    // 4. OwnerYield when owner manually speaks in a non-self chat without an explicit command
+    // 4. OwnerYield when owner manually speaks in a non-self chat without an explicit command or self-@mention
     if (event.sender.isSelfAccount && !event.conversation.isSelfChat) {
-      const cmd = this.opts.policy.extractMatchingCommand(event.message.content);
-      if (!cmd) {
+      const cmd = this.opts.policy.extractMatchingCommand(
+        event.message.content,
+        Boolean(event.flags.atMe)
+      );
+      if (!cmd && !event.flags.atMe) {
         this.chatStore.recordInboundAudit({
           ...baseAudit,
           verdict: "owner_yield",

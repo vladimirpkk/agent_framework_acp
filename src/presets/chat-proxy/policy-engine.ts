@@ -258,8 +258,9 @@ export class PolicyEngine {
     return false;
   }
 
-  extractMatchingCommand(text: string): { command: string; rest: string } | null {
-    const trimmed = text.trim();
+  extractMatchingCommand(text: string, stripLeadingAt = false): { command: string; rest: string } | null {
+    const raw = text.trim();
+    const trimmed = stripLeadingAt ? raw.replace(/^(?:@\S+\s+)+/, "").trim() : raw;
     if (!trimmed.startsWith("/")) return null;
     const match = trimmed.match(/^(\/[a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/);
     if (!match) return null;
@@ -276,7 +277,7 @@ export class PolicyEngine {
   evaluate(event: InboundMessageEvent, ctx: PolicyEvalContext): PolicyEvaluationResult {
     const isOwner = this.isOwner(event.sender.id);
     const isSelfChat = Boolean(event.conversation.isSelfChat);
-    const cmdInfo = this.extractMatchingCommand(event.message.content);
+    const cmdInfo = this.extractMatchingCommand(event.message.content, Boolean(event.flags.atMe));
 
     let triggerKind: TriggerKind = "observation";
     if (cmdInfo) {
