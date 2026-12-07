@@ -72,6 +72,8 @@ export interface ChatProxyOrchestratorOptions {
   permissionEvaluatorFactory?: (grant: TurnGrant) => PermissionEvaluator;
   /** Allow non-owner internal interactive turns (with `direct_reply`) to use `search_directory` & `forward_message` on owner's behalf. Default false. */
   allowPeerDirectoryAndForward?: boolean;
+  /** Allowlisted internal group chatIds that Owner turns (self-chat or /g /o) may start a new top-level topic in via `send_message(target_chat_id=...)` (e.g. R&D CR group). */
+  allowedCrossChatTargetIds?: string[];
   /** If true, only persist `topicPresence` on real sub-threads (`anchor !== "main"`), preventing main-lobby hijack. Default false. */
   topicPresenceThreadsOnly?: boolean;
   /** Maximum age in ms for `source === "catchup"` backfill events before being ignored as stale (default 5 minutes). */
@@ -904,16 +906,49 @@ export class ChatProxyOrchestrator {
     );
     let forwardAttemptCount = 0;
 
+    const allowlistedCrossTargets = batch.principal.isOwner
+      ? (this.opts.allowedCrossChatTargetIds ?? []).map((s) => s.trim()).filter(Boolean)
+      : [];
+    const crossTargetSet = new Set(allowlistedCrossTargets);
+
     const chatTools = buildChatSessionTools({
       grant,
+      allowedCrossChatTargetIds: allowlistedCrossTargets,
       onSendMessage: async (args) => {
+        const requestedTarget = args.targetChatId?.trim();
+        const isCrossChat = Boolean(requestedTarget && requestedTarget !== batch.chatId);
+        if (isCrossChat) {
+          if (!batch.principal.isOwner || !crossTargetSet.has(requestedTarget!)) {
+            return { ok: false, error: `cross_chat_target_not_allowed:${requestedTarget}` };
+          }
+          if (this.opts.gateway.getChatMeta) {
+            try {
+              const meta = await this.opts.gateway.getChatMeta(requestedTarget!);
+              if (meta.isExternal) {
+                return { ok: false, error: "cross_chat_external_target_denied" };
+              }
+            } catch {
+              // Allow if metadata lookup fails on an explicitly configured internal allowlist ID
+            }
+          }
+        }
+
+        const targetChatId = isCrossChat ? requestedTarget! : batch.chatId;
+        const targetAnchor = isCrossChat ? "main" : batch.anchor;
+        const targetReplyMode = isCrossChat
+          ? "plain"
+          : (args.replyMode ?? (batch.anchor !== "main" ? "thread" : "quote"));
+
         markAllSideEffect();
         const finalText = this.applyReplySignature(args.text);
         const msg: OutboundMessage = {
-          chatId: batch.chatId,
-          anchor: batch.anchor,
-          quoteId: args.quoteMsgId ?? lastEvent.message.msgId,
-          replyMode: args.replyMode ?? (batch.anchor !== "main" ? "thread" : "quote"),
+          chatId: targetChatId,
+          anchor: targetAnchor,
+          quoteId:
+            isCrossChat || targetReplyMode === "plain"
+              ? undefined
+              : (args.quoteMsgId ?? lastEvent.message.msgId),
+          replyMode: targetReplyMode,
           format: resolveOutboundFormat(finalText, args.format),
           text: finalText,
           mentions: args.mentions,
@@ -925,9 +960,18 @@ export class ChatProxyOrchestrator {
         const res = await outputCtrl.sendDirect(this.opts.gateway, msg);
         if (res.ok && !res.skippedReason) {
           const sentId = res.msgId ?? `sent_${traceId}_${outputCtrl.getStats().sentCount}`;
+          // Auto-activate topicPresence on any newly created top-level group topic (cross-chat OR same-chat plain post)
+          // so reviewers replying inside the new CR topic wake the agent automatically without re-@mentioning!
+          if (
+            res.msgId &&
+            targetReplyMode === "plain" &&
+            (isCrossChat || batch.principal.chatType === "group" || batch.principal.chatType === "topic_group")
+          ) {
+            this.chatStore.setTopicPresence(batch.principal.accountId, targetChatId, res.msgId, true);
+          }
           this.chatStore.recordDelivery({
-            chatId: batch.chatId,
-            anchor: batch.anchor,
+            chatId: targetChatId,
+            anchor: targetReplyMode === "plain" && res.msgId ? res.msgId : targetAnchor,
             sessionKey,
             sentMsgId: sentId,
             summary: args.text.slice(0, 300),
@@ -937,21 +981,23 @@ export class ChatProxyOrchestrator {
             traceId,
             sessionKey,
             category: "outbound",
-            action: "send_message",
+            action: isCrossChat ? "send_message.cross_chat" : "send_message",
             actorId: grant.agent,
             actorName: batch.principal.actorName ?? batch.principal.actorId,
-            target: batch.events[0]?.conversation.name ?? batch.chatId,
+            target: isCrossChat ? targetChatId : (batch.events[0]?.conversation.name ?? batch.chatId),
             outcome: "ok",
             summary: args.text.slice(0, 200),
             details: {
-              chatId: batch.chatId,
+              chatId: targetChatId,
               msgId: sentId,
               format: msg.format,
               replyMode: msg.replyMode,
+              crossChat: isCrossChat,
               mentions: msg.mentions ?? [],
             },
           });
           if (
+            !isCrossChat &&
             grant.executionMode === "interactive" &&
             (!this.opts.topicPresenceThreadsOnly || batch.anchor !== "main")
           ) {
@@ -1093,8 +1139,13 @@ export class ChatProxyOrchestrator {
         : undefined,
       onListChatMembers: this.opts.gateway.listChatMembers
         ? async (args) => {
+            const reqChatId = args.chatId?.trim();
+            const targetChatId =
+              reqChatId && reqChatId !== batch.chatId && crossTargetSet.has(reqChatId)
+                ? reqChatId
+                : batch.chatId;
             const members = await this.opts.gateway.listChatMembers!(
-              batch.chatId,
+              targetChatId,
               args.query,
               args.limit
             );
@@ -1105,10 +1156,10 @@ export class ChatProxyOrchestrator {
               action: "list_chat_members",
               actorId: batch.principal.actorId,
               actorName: batch.principal.actorName,
-              target: batch.chatId,
+              target: targetChatId,
               outcome: "ok",
               summary: `list_chat_members(${args.query ?? "*"}) -> ${members.length} members`,
-              details: { chatId: batch.chatId, query: args.query, count: members.length },
+              details: { chatId: targetChatId, query: args.query, count: members.length },
             });
             return members;
           }

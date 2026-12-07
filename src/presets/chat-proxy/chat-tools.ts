@@ -41,8 +41,11 @@ export function resolveOutboundFormat(
 
 export interface ChatToolHandlers {
   grant: TurnGrant;
+  /** Optional list of additional allowlisted internal chatIds that `send_message` / `list_chat_members` may target cross-chat. */
+  allowedCrossChatTargetIds?: string[];
   onSendMessage: (args: {
     text: string;
+    targetChatId?: string;
     replyMode?: OutboundMessage["replyMode"];
     format?: OutboundMessage["format"];
     quoteMsgId?: string;
@@ -71,6 +74,7 @@ export interface ChatToolHandlers {
     messageId?: string;
   }) => Promise<ContextPage>;
   onListChatMembers?: (args: {
+    chatId?: string;
     query?: string;
     limit?: number;
   }) => Promise<ChatMemberItem[]>;
@@ -106,40 +110,56 @@ export function buildChatSessionTools(handlers: ChatToolHandlers): SessionTool[]
   const { grant } = handlers;
   const tools: SessionTool[] = [];
 
+  const crossTargets = (handlers.allowedCrossChatTargetIds ?? []).map((s) => s.trim()).filter(Boolean);
+  const allowCrossChat = crossTargets.length > 0;
+
   if (grant.allowedOutputPorts.includes("direct_reply")) {
+    const sendProps: Record<string, unknown> = {
+      text: { type: "string", description: "Message text to send." },
+      reply_mode: {
+        type: "string",
+        enum: ["plain", "quote", "thread"],
+        description:
+          "Use 'plain' to start a new top-level message/topic in a group, 'thread' to reply inside the current thread, or 'quote' to quote-reply in main chat.",
+      },
+      format: {
+        type: "string",
+        enum: ["text", "markdown"],
+        description:
+          "Optional message format. Omit to auto-detect (automatically uses 'markdown' whenever **bold**, `code`, lists, headings, quotes, or [links](url) are present). Pass 'text' only to force literal unformatted characters.",
+      },
+      quote_msg_id: { type: "string" },
+      mentions: {
+        type: "array",
+        description:
+          "Optional list of users to truly @-mention. If `@name` appears in `text`, it becomes a real mention tag; otherwise it is prepended.",
+        items: {
+          type: "object",
+          properties: {
+            user_id: { type: "string", description: "Target user ID." },
+            name: { type: "string", description: "Optional display name matching @name in text." },
+          },
+          required: ["user_id"],
+        },
+      },
+      image_path: { type: "string" },
+      file_path: { type: "string" },
+    };
+    if (allowCrossChat) {
+      sendProps.target_chat_id = {
+        type: "string",
+        description: `Optional allowlisted internal group chatId (${crossTargets.join(", ")}) to start a new top-level topic in (e.g. posting a CR request with @mentions). Omit to reply to the current chat.`,
+      };
+    }
     tools.push({
       definition: {
         name: "send_message",
-        description:
-          "Send a direct reply to the current authorized chat/thread. Supports real @mentions by passing `mentions` (use `list_chat_members` or message sender IDs to obtain `user_id`). Call this instead of relying on raw text output.",
+        description: allowCrossChat
+          ? `Send a direct reply to the current chat/thread, OR pass \`target_chat_id\` (allowlisted: ${crossTargets.join(", ")}) with \`reply_mode="plain"\` to open a new top-level topic in an authorized internal group. Supports real @mentions.`
+          : "Send a direct reply to the current authorized chat/thread. Supports real @mentions by passing `mentions` (use `list_chat_members` or message sender IDs to obtain `user_id`). Call this instead of relying on raw text output.",
         inputSchema: {
           type: "object",
-          properties: {
-            text: { type: "string", description: "Message text to send to the current chat." },
-            reply_mode: { type: "string", enum: ["plain", "quote", "thread"] },
-            format: {
-              type: "string",
-              enum: ["text", "markdown"],
-              description:
-                "Optional message format. Omit to auto-detect (automatically uses 'markdown' whenever **bold**, `code`, lists, headings, quotes, or [links](url) are present). Pass 'text' only to force literal unformatted characters.",
-            },
-            quote_msg_id: { type: "string" },
-            mentions: {
-              type: "array",
-              description:
-                "Optional list of users to truly @-mention. If `@name` appears in `text`, it becomes a real mention tag; otherwise it is prepended.",
-              items: {
-                type: "object",
-                properties: {
-                  user_id: { type: "string", description: "Target user ID." },
-                  name: { type: "string", description: "Optional display name matching @name in text." },
-                },
-                required: ["user_id"],
-              },
-            },
-            image_path: { type: "string" },
-            file_path: { type: "string" },
-          },
+          properties: sendProps,
           required: ["text"],
         },
       },
@@ -151,6 +171,10 @@ export function buildChatSessionTools(handlers: ChatToolHandlers): SessionTool[]
         const mentions = parseMentions(args.mentions);
         const res = await handlers.onSendMessage({
           text,
+          targetChatId:
+            typeof args.target_chat_id === "string" && args.target_chat_id.trim()
+              ? args.target_chat_id.trim()
+              : undefined,
           replyMode: parseReplyMode(args.reply_mode),
           format:
             args.format === "markdown" || args.format === "text"
@@ -290,17 +314,25 @@ export function buildChatSessionTools(handlers: ChatToolHandlers): SessionTool[]
   }
 
   if (handlers.onListChatMembers) {
+    const memberProps: Record<string, unknown> = {
+      query: { type: "string", description: "Optional substring filter on member name." },
+      limit: { type: "number", description: "Max members to return (1-200, default 50)." },
+    };
+    if (allowCrossChat) {
+      memberProps.chat_id = {
+        type: "string",
+        description: `Optional allowlisted internal group chatId (${crossTargets.join(", ")}) to look up members in. Omit for the current chat.`,
+      };
+    }
     tools.push({
       definition: {
         name: "list_chat_members",
-        description:
-          "List or filter members of the CURRENT chat to find a person's `userId` and display `name` for `@mentions`.",
+        description: allowCrossChat
+          ? `List or filter members of the current chat (or an allowlisted internal group: ${crossTargets.join(", ")}) to find \`userId\` and \`name\` for \`@mentions\`.`
+          : "List or filter members of the CURRENT chat to find a person's `userId` and display `name` for `@mentions`.",
         inputSchema: {
           type: "object",
-          properties: {
-            query: { type: "string", description: "Optional substring filter on member name." },
-            limit: { type: "number", description: "Max members to return (1-200, default 50)." },
-          },
+          properties: memberProps,
         },
       },
       handler: async (args) => {
@@ -309,6 +341,10 @@ export function buildChatSessionTools(handlers: ChatToolHandlers): SessionTool[]
             ? Math.max(1, Math.min(200, Math.floor(args.limit)))
             : 50;
         const members = await handlers.onListChatMembers!({
+          chatId:
+            typeof args.chat_id === "string" && args.chat_id.trim()
+              ? args.chat_id.trim()
+              : undefined,
           query: typeof args.query === "string" && args.query.trim() ? args.query.trim() : undefined,
           limit,
         });

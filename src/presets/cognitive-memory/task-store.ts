@@ -244,6 +244,7 @@ export class TaskStore {
       executor?: TaskExecutor;
       strategy?: string;
       detail?: string;
+      threadRef?: string;
       artifactsMerge?: Record<string, unknown>;
       logEntry?: Omit<TaskRunEntry, "tsMs">;
       closeReason?: string;
@@ -264,7 +265,7 @@ export class TaskStore {
       .prepare(
         `
         UPDATE tasks
-        SET status = ?, priority = ?, executor = ?, strategy = ?, detail = ?,
+        SET status = ?, priority = ?, executor = ?, strategy = ?, detail = ?, thread_ref = ?,
             artifacts_json = ?, run_log_json = ?, updated_at_ms = ?, closed_at_ms = ?
         WHERE id = ?
         `
@@ -275,6 +276,7 @@ export class TaskStore {
         patch.executor ?? cur.executor,
         patch.strategy ?? cur.strategy ?? null,
         patch.detail ?? cur.detail,
+        patch.threadRef ?? cur.threadRef ?? null,
         JSON.stringify(artifacts),
         JSON.stringify(runLog),
         now,

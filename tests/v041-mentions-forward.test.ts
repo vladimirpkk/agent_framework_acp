@@ -682,4 +682,253 @@ describe("v0.4.1 Chat Proxy: @mentions, list_chat_members, owner-only search_dir
     assert.deepEqual(receivedFormats, [undefined, "text", "markdown"]);
     assert.equal(resolveOutboundFormat("1. **结论**\n   - 已定位 `bug`", receivedFormats[0]), "markdown");
   });
+
+  it("supports allowlisted cross-chat CR topic creation for Owner, blocks unallowlisted/non-owner targets, and auto-activates topicPresence", async () => {
+    const sentMessages: OutboundMessage[] = [];
+    const listedChats: string[] = [];
+    let emit!: (ev: GatewayEvent) => Promise<void>;
+
+    const gateway: ChannelGatewayPort = {
+      provider: "mock-lark",
+      async start(cb) {
+        emit = async (ev) => {
+          await cb(ev);
+        };
+      },
+      async stop() {},
+      async getChatMeta(chatId) {
+        return {
+          exists: true,
+          chatId,
+          chatType: "group",
+          name: chatId,
+          isExternal: chatId === "chat_ext_allowlisted",
+          isSelfChat: false,
+        };
+      },
+      async sendMessage(msg) {
+        sentMessages.push(msg);
+        return { delivered: true, msgId: `cr_msg_${sentMessages.length}` };
+      },
+      async listChatMembers(chatId) {
+        listedChats.push(chatId);
+        return chatId === "chat_cr"
+          ? [
+              { userId: "u_rev1", name: "Reviewer1" },
+              { userId: "u_rev2", name: "Reviewer2" },
+            ]
+          : [{ userId: "u_owner", name: "Owner" }];
+      },
+    };
+
+    const store = new KernelStore(":memory:");
+    let runtime!: SessionRuntime;
+    let turnCount = 0;
+
+    const acp: AcpBackend = {
+      async ensureSession(args) {
+        return {
+          workerId: args.session.agent,
+          sessionKey: args.session.sessionKey,
+          sessionUuid: args.sessionUuid,
+          acpSessionId: `acp_${args.sessionUuid.slice(0, 6)}`,
+          resumed: false,
+          rebuilt: false,
+        };
+      },
+      async runTurn(input) {
+        turnCount += 1;
+        if (turnCount === 1) {
+          // Owner self-chat: list members in allowlisted CR group & open new CR topic
+          const memRes = await runtime.mcpHub.invokeTool(
+            input.handle.sessionUuid,
+            "list_chat_members",
+            { chat_id: "chat_cr" }
+          );
+          assert.equal(memRes.isError, undefined);
+          assert.ok(memRes.content[0]?.text?.includes("u_rev1"));
+
+          // Unallowlisted cross-chat target MUST be denied
+          const deniedRes = await runtime.mcpHub.invokeTool(
+            input.handle.sessionUuid,
+            "send_message",
+            { target_chat_id: "chat_random", text: "should fail" }
+          );
+          assert.equal(deniedRes.isError, true);
+          assert.ok(deniedRes.content[0]?.text?.includes("cross_chat_target_not_allowed"));
+
+          // External group even if allowlisted MUST be denied
+          const extDenied = await runtime.mcpHub.invokeTool(
+            input.handle.sessionUuid,
+            "send_message",
+            { target_chat_id: "chat_ext_allowlisted", text: "should fail external" }
+          );
+          assert.equal(extDenied.isError, true);
+          assert.ok(extDenied.content[0]?.text?.includes("cross_chat_external_target_denied"));
+
+          // Allowlisted internal CR group MUST succeed as plain top-level topic & auto-activate topicPresence
+          const okRes = await runtime.mcpHub.invokeTool(
+            input.handle.sessionUuid,
+            "send_message",
+            {
+              target_chat_id: "chat_cr",
+              reply_mode: "plain",
+              text: "请 @Reviewer1 深度 CR: https://code.example.com/mr/42",
+              mentions: [{ user_id: "u_rev1", name: "Reviewer1" }],
+            }
+          );
+          assert.equal(okRes.isError, undefined);
+          return { stopReason: "end_turn", assistantText: "posted CR", cancelled: false };
+        }
+
+        if (turnCount === 2) {
+          // Non-owner reviewer replies in the newly created CR topic WITHOUT @mentioning Owner -> woke automatically!
+          // Non-owner MUST NOT be able to cross-post to another chat
+          const peerCross = await runtime.mcpHub.invokeTool(
+            input.handle.sessionUuid,
+            "send_message",
+            { target_chat_id: "chat_owner_self", text: "nope" }
+          );
+          assert.equal(peerCross.isError, true);
+          assert.ok(peerCross.content[0]?.text?.includes("cross_chat_target_not_allowed"));
+
+          const replyRes = await runtime.mcpHub.invokeTool(
+            input.handle.sessionUuid,
+            "send_message",
+            { text: "收到 CR 意见，马上改" }
+          );
+          assert.equal(replyRes.isError, undefined);
+          return { stopReason: "end_turn", assistantText: "replied in topic", cancelled: false };
+        }
+
+        return { stopReason: "end_turn", assistantText: "ok", cancelled: false };
+      },
+      async shutdown() {},
+    };
+
+    const policy = new PolicyEngine({
+      ownerIds: ["u_owner"],
+      modeDefaults: {
+        interactive: {
+          agent: "dev",
+          profile: "collab_ro",
+          stealth: false,
+          requireReply: false,
+          ports: ["direct_reply"],
+          memoryScopes: ["shared"],
+        },
+      },
+      rules: [
+        {
+          name: "owner_self",
+          who: ["owner"],
+          where: ["self"],
+          trigger: "any",
+          mode: "interactive",
+          agent: "dev",
+          profile: "owner",
+          ports: ["direct_reply"],
+        },
+        {
+          name: "cr_group_mention_only",
+          who: ["*"],
+          where: ["chat_cr"],
+          trigger: "mention_only",
+          mode: "interactive",
+          agent: "dev",
+          profile: "collab_ro",
+          ports: ["direct_reply"],
+        },
+      ],
+    });
+
+    runtime = new SessionRuntime({ store, acp });
+    const completed: TurnSummary[] = [];
+    const orchestrator = new ChatProxyOrchestrator({
+      runtime,
+      gateway,
+      policy,
+      allowedCrossChatTargetIds: ["chat_cr", "chat_ext_allowlisted"],
+      topicPresenceThreadsOnly: true,
+      coalescerConfig: { interactiveWindowMs: 10 },
+      onTurnSettled: (s) => completed.push(s),
+    });
+
+    await orchestrator.start();
+    try {
+      // 1. Owner asks from self-chat to open CR topic in chat_cr
+      await emit({
+        type: "message.received",
+        seq: 1,
+        traceId: "tr_cross_1",
+        source: "live",
+        accountId: "acc1",
+        eventTimeMs: Date.now(),
+        message: {
+          msgId: "m_self_1",
+          chatId: "chat_owner_self",
+          chatType: "p2p",
+          scope: "chat",
+          anchor: "main",
+          msgType: "text",
+          content: "帮我去研发群开个 CR 话题",
+        },
+        sender: { id: "u_owner", name: "Owner", isSelfAccount: true, isBot: false, isExternal: false },
+        conversation: { name: "Self", isExternal: false, isSelfChat: true },
+        flags: { atMe: false, isGatewayEcho: false },
+      });
+
+      const waitUntil = async (fn: () => boolean) => {
+        for (let i = 0; i < 100; i++) {
+          if (fn()) return;
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        throw new Error("Timed out");
+      };
+      await waitUntil(() => completed.length >= 1);
+
+      assert.deepEqual(listedChats, ["chat_cr"]);
+      assert.equal(sentMessages.length, 1);
+      assert.equal(sentMessages[0]!.chatId, "chat_cr");
+      assert.equal(sentMessages[0]!.replyMode, "plain");
+      assert.equal(sentMessages[0]!.anchor, "main");
+      assert.equal(sentMessages[0]!.quoteId, undefined);
+      assert.equal(
+        orchestrator.chatStore.hasTopicPresence("acc1", "chat_cr", "cr_msg_1"),
+        true,
+        "topicPresence must be auto-activated on newly created cross-chat CR topic"
+      );
+
+      // 2. Reviewer replies inside that new CR topic WITHOUT @mentioning Owner -> MUST wake automatically!
+      await emit({
+        type: "message.received",
+        seq: 2,
+        traceId: "tr_cross_2",
+        source: "live",
+        accountId: "acc1",
+        eventTimeMs: Date.now(),
+        message: {
+          msgId: "m_rev_reply_1",
+          chatId: "chat_cr",
+          chatType: "group",
+          scope: "topic",
+          anchor: "cr_msg_1",
+          rootId: "cr_msg_1",
+          msgType: "text",
+          content: "第 30 行可以加个空值判断",
+        },
+        sender: { id: "u_rev1", name: "Reviewer1", isSelfAccount: false, isBot: false, isExternal: false },
+        conversation: { name: "CR Group", isExternal: false, isSelfChat: false },
+        flags: { atMe: false, isGatewayEcho: false },
+      });
+      await waitUntil(() => completed.length >= 2);
+      assert.equal(turnCount, 2);
+      assert.equal(sentMessages.length, 2);
+      assert.equal(sentMessages[1]!.chatId, "chat_cr");
+      assert.equal(sentMessages[1]!.anchor, "cr_msg_1");
+    } finally {
+      await orchestrator.stop();
+      store.close();
+    }
+  });
 });
