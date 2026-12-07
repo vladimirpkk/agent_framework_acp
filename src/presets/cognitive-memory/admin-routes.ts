@@ -38,7 +38,10 @@ function adminScopeFromUrl(url: URL): AccessScope {
   if (aud === "owner_dm" || aud === "internal_group" || aud === "internal_dm" || aud === "external") {
     return buildAccessScope({ audience: aud, chatId, actorId: "admin" });
   }
-  return buildAccessScope({ audience: "owner_dm", chatId, actorId: "admin" });
+  const base = buildAccessScope({ audience: "owner_dm", chatId, actorId: "admin" });
+  // When Owner browses Admin Console without specifying a single audience/chatId filter,
+  // include all `chat_local:*` rings so list totals match `/api/cognitive/stats` 1:1.
+  return chatId ? base : { ...base, includeAllChatLocal: true };
 }
 
 /**

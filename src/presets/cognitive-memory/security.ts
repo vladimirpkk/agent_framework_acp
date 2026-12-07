@@ -15,6 +15,8 @@ export interface AccessScope {
   allowedRings: VisibilityRing[];
   chatId?: string;
   isOwnerPrivateContext?: boolean;
+  /** Authenticated Owner Admin Console only: include all `chat_local:*` rings when browsing across all chats. NEVER set by `buildAccessScope()`. */
+  includeAllChatLocal?: boolean;
   actorId?: string;
 }
 
@@ -144,8 +146,15 @@ export function buildRingWhereClause(
 ): { sql: string; params: string[] } {
   const valid = (scope?.allowedRings ?? []).filter((r) => isValidVisibilityRing(r));
   if (valid.length === 0) return { sql: "1 = 0", params: [] };
+  const inExpr = `${column} IN (${valid.map(() => "?").join(", ")})`;
+  if (scope?.isOwnerPrivateContext && scope?.includeAllChatLocal) {
+    return {
+      sql: `(${inExpr} OR ${column} LIKE 'chat_local:%')`,
+      params: valid,
+    };
+  }
   return {
-    sql: `${column} IN (${valid.map(() => "?").join(", ")})`,
+    sql: inExpr,
     params: valid,
   };
 }
