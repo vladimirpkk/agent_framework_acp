@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { KernelStore, SessionRuntime, type AcpBackend } from "../src/kernel/index.js";
 import {
+  buildChatSessionTools,
   ChatProxyOrchestrator,
+  containsMarkdownSyntax,
   PolicyEngine,
+  resolveOutboundFormat,
   type ChannelGatewayPort,
   type ForwardMessagesRequest,
   type GatewayEvent,
@@ -623,5 +626,60 @@ describe("v0.4.1 Chat Proxy: @mentions, list_chat_members, owner-only search_dir
       await orchestrator.stop();
       store.close();
     }
+  });
+
+  it("auto-detects markdown when format is omitted while respecting explicit format overrides", async () => {
+    assert.equal(containsMarkdownSyntax("收到，稍等我查一下，2-3 分钟后同步。"), false);
+    assert.equal(containsMarkdownSyntax("v1.0 已发布，2 * 3 = 6"), false);
+    assert.equal(containsMarkdownSyntax("根因是发生了**幻觉错拼**"), true);
+    assert.equal(containsMarkdownSyntax("排查了 `search-local.cjs` 脚本"), true);
+    assert.equal(containsMarkdownSyntax("1. **为什么失败？**\n   - 原因 A"), true);
+    assert.equal(containsMarkdownSyntax("参考 [文档](https://example.com/doc)"), true);
+    assert.equal(containsMarkdownSyntax("```ts\nconst x = 1;\n```"), true);
+
+    assert.equal(resolveOutboundFormat("收到，稍等"), "text");
+    assert.equal(resolveOutboundFormat("根因是**错拼**"), "markdown");
+    assert.equal(resolveOutboundFormat("根因是**错拼**", "text"), "text");
+    assert.equal(resolveOutboundFormat("收到，稍等", "markdown"), "markdown");
+
+    const receivedFormats: Array<OutboundMessage["format"]> = [];
+    const tools = buildChatSessionTools({
+      grant: {
+        verdict: "allow",
+        ruleName: "test",
+        executionMode: "interactive",
+        lane: "interactive",
+        agent: "mock",
+        profile: "default",
+        policyRevision: "rev1",
+        stealth: false,
+        requireReply: false,
+        allowedOutputPorts: ["direct_reply"],
+        memoryScopes: [],
+        browser: "none",
+        activateTopicOnly: false,
+      },
+      onSendMessage: async (args) => {
+        receivedFormats.push(args.format);
+        return { ok: true, msgId: "m1" };
+      },
+      onSubmitDraft: async () => ({ ok: true, draftId: "d1" }),
+      onWhisperOwner: async () => ({ ok: true }),
+    });
+
+    const sendTool = tools.find((t) => t.definition.name === "send_message")!;
+    const toolCtx = {
+      sessionKey: "s1",
+      sessionUuid: "u1",
+      traceId: "t1",
+      agent: "mock",
+      signal: new AbortController().signal,
+    };
+    await sendTool.handler({ text: "1. **结论**\n   - 已定位 `bug`" }, toolCtx);
+    await sendTool.handler({ text: "plain", format: "text" }, toolCtx);
+    await sendTool.handler({ text: "plain", format: "markdown" }, toolCtx);
+
+    assert.deepEqual(receivedFormats, [undefined, "text", "markdown"]);
+    assert.equal(resolveOutboundFormat("1. **结论**\n   - 已定位 `bug`", receivedFormats[0]), "markdown");
   });
 });

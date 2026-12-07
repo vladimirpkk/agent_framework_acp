@@ -20,6 +20,7 @@ import { ChatProxyStore, type DraftOutboxRow, type DraftStatus } from "./chat-st
 import {
   buildChatSessionTools,
   createChatPermissionEvaluator,
+  resolveOutboundFormat,
 } from "./chat-tools.js";
 import { DualTrackCoalescer, type CoalescedBatch, type CoalescerConfig } from "./coalescer.js";
 import {
@@ -713,6 +714,7 @@ export class ChatProxyOrchestrator {
       const fuseMs = this.opts.deliveryFuseMs ?? 60_000;
       const ac = new AbortController();
       let timer: ReturnType<typeof setTimeout> | undefined;
+      const finalDraftText = this.applyReplySignature(claimed.text);
       try {
         const res = await Promise.race([
           this.opts.gateway.sendMessage(
@@ -721,7 +723,8 @@ export class ChatProxyOrchestrator {
               anchor: claimed.anchor,
               quoteId: claimed.replyToMsgId,
               replyMode: claimed.replyToMsgId ? "quote" : "plain",
-              text: this.applyReplySignature(claimed.text),
+              format: resolveOutboundFormat(finalDraftText),
+              text: finalDraftText,
               idempotencyKey: `draft:${claimed.draftId}`,
               markAgentSent: true,
             },
@@ -902,13 +905,14 @@ export class ChatProxyOrchestrator {
       grant,
       onSendMessage: async (args) => {
         markAllSideEffect();
+        const finalText = this.applyReplySignature(args.text);
         const msg: OutboundMessage = {
           chatId: batch.chatId,
           anchor: batch.anchor,
           quoteId: args.quoteMsgId ?? lastEvent.message.msgId,
           replyMode: args.replyMode ?? (batch.anchor !== "main" ? "thread" : "quote"),
-          format: args.format ?? "text",
-          text: this.applyReplySignature(args.text),
+          format: resolveOutboundFormat(finalText, args.format),
+          text: finalText,
           mentions: args.mentions,
           imagePath: args.imagePath,
           filePath: args.filePath,
@@ -1530,14 +1534,21 @@ export class ChatProxyOrchestrator {
 
     const tools = buildChatSessionTools({
       grant,
-      onSendMessage: async (args) =>
-        outputCtrl.sendDirect(this.opts.gateway, {
+      onSendMessage: async (args) => {
+        const finalText = this.applyReplySignature(args.text);
+        return outputCtrl.sendDirect(this.opts.gateway, {
           chatId,
           anchor,
-          text: this.applyReplySignature(args.text),
+          replyMode: args.replyMode,
+          format: resolveOutboundFormat(finalText, args.format),
+          text: finalText,
+          mentions: args.mentions,
+          imagePath: args.imagePath,
+          filePath: args.filePath,
           idempotencyKey: `${traceId}:send:${outputCtrl.getStats().attemptedCount + 1}`,
           markAgentSent: true,
-        }),
+        });
+      },
       onSubmitDraft: async (args) => {
         const draft = this.chatStore.createDraft({
           traceId,

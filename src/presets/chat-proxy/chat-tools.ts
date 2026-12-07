@@ -16,6 +16,29 @@ import type {
   TurnGrant,
 } from "./types.js";
 
+export function containsMarkdownSyntax(text: string): boolean {
+  if (!text) return false;
+  return (
+    /^```/m.test(text) ||
+    /^#{1,6}\s+\S/m.test(text) ||
+    /^>\s+\S/m.test(text) ||
+    /^\s*[-*+]\s+\S/m.test(text) ||
+    /^\s*\d{1,9}[.)]\s+\S/m.test(text) ||
+    /\*\*[^\n*]+\*\*/.test(text) ||
+    /`[^`\n]+`/.test(text) ||
+    /\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)/.test(text)
+  );
+}
+
+export function resolveOutboundFormat(
+  text: string,
+  requested?: OutboundMessage["format"]
+): "text" | "markdown" {
+  if (requested === "markdown") return "markdown";
+  if (requested === "text") return "text";
+  return containsMarkdownSyntax(text) ? "markdown" : "text";
+}
+
 export interface ChatToolHandlers {
   grant: TurnGrant;
   onSendMessage: (args: {
@@ -94,7 +117,12 @@ export function buildChatSessionTools(handlers: ChatToolHandlers): SessionTool[]
           properties: {
             text: { type: "string", description: "Message text to send to the current chat." },
             reply_mode: { type: "string", enum: ["plain", "quote", "thread"] },
-            format: { type: "string", enum: ["text", "markdown"] },
+            format: {
+              type: "string",
+              enum: ["text", "markdown"],
+              description:
+                "Optional message format. Omit to auto-detect (automatically uses 'markdown' whenever **bold**, `code`, lists, headings, quotes, or [links](url) are present). Pass 'text' only to force literal unformatted characters.",
+            },
             quote_msg_id: { type: "string" },
             mentions: {
               type: "array",
@@ -124,7 +152,10 @@ export function buildChatSessionTools(handlers: ChatToolHandlers): SessionTool[]
         const res = await handlers.onSendMessage({
           text,
           replyMode: parseReplyMode(args.reply_mode),
-          format: args.format === "markdown" ? "markdown" : "text",
+          format:
+            args.format === "markdown" || args.format === "text"
+              ? args.format
+              : undefined,
           quoteMsgId: typeof args.quote_msg_id === "string" ? args.quote_msg_id : undefined,
           mentions,
           imagePath: typeof args.image_path === "string" ? args.image_path : undefined,
