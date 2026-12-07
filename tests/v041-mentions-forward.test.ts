@@ -1130,4 +1130,192 @@ describe("v0.4.1 Chat Proxy: @mentions, list_chat_members, owner-only search_dir
       store.close();
     }
   });
+
+  it("allows in-flight delivery after unrelated policy hot-reload while still blocking genuine permission revocations", async () => {
+    const sentMessages: OutboundMessage[] = [];
+    let emit!: (ev: GatewayEvent) => Promise<void>;
+
+    const gateway: ChannelGatewayPort = {
+      provider: "mock-lark",
+      async start(cb) {
+        emit = async (ev) => {
+          await cb(ev);
+        };
+      },
+      async stop() {},
+      async sendMessage(msg) {
+        sentMessages.push(msg);
+        return { delivered: true, msgId: `out_${sentMessages.length}` };
+      },
+    };
+
+    const basePolicyConfig = {
+      ownerIds: ["u_owner"],
+      modeDefaults: {
+        interactive: {
+          agent: "agy",
+          profile: "collab_ro",
+          stealth: false,
+          requireReply: false,
+          ports: ["direct_reply" as const],
+          memoryScopes: ["shared" as const],
+        },
+      },
+      rules: [
+        {
+          name: "rd_group_cmd",
+          who: ["*"],
+          where: ["chat_rd"],
+          trigger: "command:/g" as const,
+          mode: "interactive" as const,
+          agent: "agy",
+          profile: "collab_ro",
+          ports: ["direct_reply" as const],
+        },
+      ],
+    };
+
+    const policy = new PolicyEngine(basePolicyConfig);
+    const store = new KernelStore(":memory:");
+    let runtime!: SessionRuntime;
+    let turnIndex = 0;
+
+    const acp: AcpBackend = {
+      async ensureSession(args) {
+        return {
+          workerId: args.session.agent,
+          sessionKey: args.session.sessionKey,
+          sessionUuid: args.sessionUuid,
+          acpSessionId: `acp_${args.sessionUuid.slice(0, 6)}`,
+          resumed: false,
+          rebuilt: false,
+        };
+      },
+      async runTurn(input) {
+        turnIndex += 1;
+        if (turnIndex === 1) {
+          // Simulate mid-turn hot-reload adding an UNRELATED rule -> revision changes, chat_rd still allowed!
+          policy.updateConfig({
+            ...basePolicyConfig,
+            rules: [
+              ...basePolicyConfig.rules,
+              {
+                name: "unrelated_owner_rule",
+                who: ["owner"],
+                where: ["group"],
+                trigger: "mention",
+                mode: "interactive",
+                agent: "agy",
+                profile: "owner",
+                ports: ["direct_reply"],
+              },
+            ],
+          });
+          const res = await runtime.mcpHub.invokeTool(input.handle.sessionUuid, "send_message", {
+            text: "root cause report delivered after unrelated hot-reload",
+          });
+          assert.equal(res.isError, undefined, "Unrelated hot-reload must NOT block in-flight delivery");
+          return { stopReason: "end_turn", assistantText: "delivered", cancelled: false };
+        }
+
+        // Turn 2: Simulate mid-turn hot-reload REVOKING chat_rd -> MUST fail closed!
+        policy.updateConfig({
+          ...basePolicyConfig,
+          rules: [
+            {
+              name: "deny_rd_group",
+              who: ["*"],
+              where: ["chat_rd"],
+              trigger: "any",
+              mode: "deny",
+              agent: "agy",
+              profile: "collab_ro",
+              ports: ["silent"],
+            },
+          ],
+        });
+        const blocked = await runtime.mcpHub.invokeTool(input.handle.sessionUuid, "send_message", {
+          text: "must be blocked after revoke",
+        });
+        assert.equal(blocked.isError, true, "Revoked policy must fail closed before delivery");
+        assert.match(blocked.content[0]?.text ?? "", /policy_revoked_before_delivery/);
+        return { stopReason: "end_turn", assistantText: "blocked", cancelled: false };
+      },
+      async shutdown() {},
+    };
+
+    runtime = new SessionRuntime({ store, acp });
+    const completed: TurnSummary[] = [];
+    const orchestrator = new ChatProxyOrchestrator({
+      runtime,
+      gateway,
+      policy,
+      coalescerConfig: { interactiveWindowMs: 10 },
+      onTurnSettled: (s) => completed.push(s),
+    });
+
+    await orchestrator.start();
+    try {
+      const waitUntil = async (fn: () => boolean) => {
+        for (let i = 0; i < 100; i++) {
+          if (fn()) return;
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        throw new Error("Timed out");
+      };
+
+      await emit({
+        type: "message.received",
+        seq: 1,
+        traceId: "tr_hotreload_1",
+        source: "live",
+        accountId: "acc1",
+        eventTimeMs: Date.now(),
+        message: {
+          msgId: "m_hr_1",
+          chatId: "chat_rd",
+          chatType: "group",
+          scope: "topic",
+          anchor: "t_hr_1",
+          rootId: "t_hr_1",
+          msgType: "text",
+          content: "/g 看下这个问题",
+        },
+        sender: { id: "u_colleague", name: "Colleague", isSelfAccount: false, isBot: false, isExternal: false },
+        conversation: { name: "RD", isExternal: false, isSelfChat: false },
+        flags: { atMe: false, isGatewayEcho: false },
+      });
+      await waitUntil(() => completed.length >= 1);
+      assert.equal(sentMessages.length, 1);
+
+      // Reset policy to allow chat_rd again for Turn 2
+      policy.updateConfig(basePolicyConfig);
+      await emit({
+        type: "message.received",
+        seq: 2,
+        traceId: "tr_hotreload_2",
+        source: "live",
+        accountId: "acc1",
+        eventTimeMs: Date.now(),
+        message: {
+          msgId: "m_hr_2",
+          chatId: "chat_rd",
+          chatType: "group",
+          scope: "topic",
+          anchor: "t_hr_2",
+          rootId: "t_hr_2",
+          msgType: "text",
+          content: "/g 再查一下",
+        },
+        sender: { id: "u_colleague", name: "Colleague", isSelfAccount: false, isBot: false, isExternal: false },
+        conversation: { name: "RD", isExternal: false, isSelfChat: false },
+        flags: { atMe: false, isGatewayEcho: false },
+      });
+      await waitUntil(() => completed.length >= 2);
+      assert.equal(sentMessages.length, 1, "Revoked turn must not have sent any message");
+    } finally {
+      await orchestrator.stop();
+      store.close();
+    }
+  });
 });

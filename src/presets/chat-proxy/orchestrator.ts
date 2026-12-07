@@ -37,6 +37,7 @@ import {
   type GatewayEvent,
   type InboundMessageEvent,
   type OutboundMessage,
+  type OutputPort,
   type OwnerNotifyPort,
   type PersonalPrincipal,
   type TurnGrant,
@@ -810,6 +811,44 @@ export class ChatProxyOrchestrator {
     }
   }
 
+  /**
+   * Re-validates an in-flight turn's authorization when `policy.yaml` hot-reloads mid-turn.
+   * Fast-paths in O(1) when policyRevision is unchanged. When policyRevision changes, re-evaluates
+   * the triggering event against the new policy so unrelated rule edits NEVER kill an in-flight
+   * turn or block delivery, while genuine revocations (deny/ignore or port removal) still fail closed.
+   */
+  private checkPolicyStillAuthorizes(
+    event: InboundMessageEvent,
+    originalGrant: TurnGrant,
+    requiredPort?: OutputPort
+  ): string | null {
+    if (this.opts.policy.getPolicyRevision() === originalGrant.policyRevision) {
+      return null;
+    }
+    const topicPresence = this.chatStore.hasTopicPresence(
+      event.accountId,
+      event.message.chatId,
+      event.message.anchor
+    );
+    const reeval = this.opts.policy.evaluate(event, { topicPresence });
+    const freshGrant = originalGrant.isPassive
+      ? reeval.passiveGrants.find((g) => g.ruleName === originalGrant.ruleName) ??
+        reeval.passiveGrants.find(
+          (g) =>
+            g.verdict === "allow" &&
+            (!requiredPort || g.allowedOutputPorts.includes(requiredPort))
+        )
+      : reeval.grant;
+
+    if (!freshGrant || freshGrant.verdict !== "allow") {
+      return "policy_revoked_before_delivery";
+    }
+    if (requiredPort && !freshGrant.allowedOutputPorts.includes(requiredPort)) {
+      return `policy_port_revoked_before_delivery:${requiredPort}`;
+    }
+    return null;
+  }
+
   private async executeCoalescedBatch(batch: CoalescedBatch): Promise<TurnSummary> {
     const lastEvent = batch.events[batch.events.length - 1]!;
     const traceId = lastEvent.traceId || `tr_${randomUUID().slice(0, 12)}`;
@@ -892,9 +931,8 @@ export class ChatProxyOrchestrator {
       maxDirectMessages: this.opts.maxDirectMessagesPerTurn,
       deliveryFuseMs: this.opts.deliveryFuseMs,
       verifyBeforeDeliver: () => {
-        if (this.opts.policy.getPolicyRevision() !== grant.policyRevision) {
-          return "policy_revision_changed_before_delivery";
-        }
+        const policyErr = this.checkPolicyStillAuthorizes(lastEvent, grant, "direct_reply");
+        if (policyErr) return policyErr;
         if (grant.executionMode === "observation" && this.yieldedKeys.has(yieldScope)) {
           return "owner_yielded_before_delivery";
         }
@@ -1030,8 +1068,9 @@ export class ChatProxyOrchestrator {
         if (!outputCtrl.hasPort("submit_draft")) {
           return { ok: false, error: "port_not_granted:submit_draft" };
         }
-        if (this.opts.policy.getPolicyRevision() !== grant.policyRevision) {
-          return { ok: false, error: "policy_revision_changed_before_delivery" };
+        const policyErr = this.checkPolicyStillAuthorizes(lastEvent, grant, "submit_draft");
+        if (policyErr) {
+          return { ok: false, error: policyErr };
         }
         if (this.yieldedKeys.has(yieldScope)) {
           return { ok: false, error: "owner_yielded_before_delivery" };
@@ -1086,8 +1125,9 @@ export class ChatProxyOrchestrator {
         if (!outputCtrl.hasPort("whisper_owner")) {
           return { ok: false, error: "port_not_granted:whisper_owner" };
         }
-        if (this.opts.policy.getPolicyRevision() !== grant.policyRevision) {
-          return { ok: false, error: "policy_revision_changed_before_delivery" };
+        const policyErr = this.checkPolicyStillAuthorizes(lastEvent, grant, "whisper_owner");
+        if (policyErr) {
+          return { ok: false, error: policyErr };
         }
         markAllSideEffect();
         const jumpUrl = await this.opts.gateway
@@ -1197,8 +1237,9 @@ export class ChatProxyOrchestrator {
               if (!outputCtrl.hasPort("direct_reply")) {
                 return { ok: false, error: "port_not_granted:direct_reply" };
               }
-              if (this.opts.policy.getPolicyRevision() !== grant.policyRevision) {
-                return { ok: false, error: "policy_revision_changed_before_delivery" };
+              const policyErr = this.checkPolicyStillAuthorizes(lastEvent, grant, "direct_reply");
+              if (policyErr) {
+                return { ok: false, error: policyErr };
               }
               if (this.yieldedKeys.has(yieldScope)) {
                 return { ok: false, error: "owner_yielded_before_delivery" };
@@ -1315,7 +1356,7 @@ export class ChatProxyOrchestrator {
       permissionEvaluator: parentPermEvaluator,
       hooks: {
         beforeExecute: async () => {
-          if (this.opts.policy.getPolicyRevision() !== grant.policyRevision) {
+          if (this.checkPolicyStillAuthorizes(lastEvent, grant) !== null) {
             return { proceed: false, reason: "policy_stale" };
           }
           if (!grant.stealth) {
@@ -1379,7 +1420,7 @@ export class ChatProxyOrchestrator {
             UPSTREAM_TRANSPORT_ERROR_RE.test(firstRes.assistantText ?? "") &&
             stats.sentCount === 0 &&
             !stats.deliveryUncertain &&
-            this.opts.policy.getPolicyRevision() === grant.policyRevision
+            this.checkPolicyStillAuthorizes(lastEvent, grant) === null
           ) {
             await new Promise((r) => setTimeout(r, 1500));
             return {
@@ -1392,7 +1433,7 @@ export class ChatProxyOrchestrator {
             stats.sentCount === 0 &&
             !stats.deliveryUncertain &&
             outputCtrl.hasPort("direct_reply") &&
-            this.opts.policy.getPolicyRevision() === grant.policyRevision
+            this.checkPolicyStillAuthorizes(lastEvent, grant, "direct_reply") === null
           ) {
             return {
               retryInstruction:
@@ -1625,9 +1666,7 @@ export class ChatProxyOrchestrator {
       grant,
       deliveryFuseMs: this.opts.deliveryFuseMs,
       verifyBeforeDeliver: () =>
-        this.opts.policy.getPolicyRevision() !== grant.policyRevision
-          ? "policy_revision_changed_before_delivery"
-          : null,
+        this.checkPolicyStillAuthorizes(syntheticEvent, grant, "direct_reply"),
     });
 
     const tools = buildChatSessionTools({
