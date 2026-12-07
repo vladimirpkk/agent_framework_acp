@@ -109,6 +109,31 @@ export function createCognitiveAdminRoutes(opts: CognitiveAdminRoutesOptions): A
         });
         return true;
       }
+      if (method === "PATCH") {
+        if (!wikiVault) {
+          sendJson(501, { error: "wiki_vault_not_configured" });
+          return true;
+        }
+        const body = await readJson();
+        const targetRing = typeof body.ring === "string" ? body.ring.trim() : "";
+        if (!isValidVisibilityRing(targetRing)) {
+          sendJson(400, { error: "valid_ring_required" });
+          return true;
+        }
+        const actor = typeof body.actorId === "string" ? body.actorId : "owner_admin";
+        const res = wikiVault.setPageRing({ slug, ring: targetRing, store: wiki });
+        if (res.updated) {
+          auditStore?.recordAction({
+            category: "cognitive",
+            action: "wiki.change_ring",
+            actorId: actor,
+            target: slug,
+            summary: `Changed wiki ${slug} ring to ${targetRing}`,
+          });
+        }
+        sendJson(res.updated ? 200 : 404, { ...res, slug });
+        return true;
+      }
       if (method === "DELETE") {
         const deleted = wikiVault
           ? wikiVault.deletePage(slug, wiki).deleted

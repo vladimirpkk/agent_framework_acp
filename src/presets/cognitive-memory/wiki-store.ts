@@ -432,6 +432,27 @@ export class GitWikiVault {
     return fs.existsSync(fp) ? fs.readFileSync(fp, "utf8") : null;
   }
 
+  /** Updates the visibility ring in YAML frontmatter on disk and re-indexes page + sections. */
+  setPageRing(args: {
+    slug: string;
+    ring: VisibilityRing;
+    store?: WikiStore;
+  }): { updated: boolean; filePath: string; ring: VisibilityRing } {
+    assertValidRing(args.ring);
+    const filePath = this.resolveSlugPath(args.slug);
+    if (!fs.existsSync(filePath)) {
+      return { updated: false, filePath, ring: args.ring };
+    }
+    const raw = fs.readFileSync(filePath, "utf8");
+    const parsed = parseWikiMarkdown(args.slug, raw);
+    const nextFm = { ...parsed.frontmatter, ring: args.ring };
+    const nextMarkdown = `---\n${YAML.stringify(nextFm).trim()}\n---\n\n${parsed.body.trim()}\n`;
+    fs.writeFileSync(filePath, nextMarkdown, "utf8");
+    if (args.store) this.indexFile(args.slug, filePath, nextMarkdown, args.store);
+    this.commitChanges(`wiki(ring): ${args.slug} -> ${args.ring}`);
+    return { updated: true, filePath, ring: args.ring };
+  }
+
   deletePage(slug: string, store?: WikiStore): { deleted: boolean; filePath: string } {
     const filePath = this.resolveSlugPath(slug);
     let fileDeleted = false;
