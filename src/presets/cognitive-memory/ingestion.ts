@@ -351,26 +351,38 @@ const LLM_EXTRACTOR_SYSTEM_PROMPT = [
   '  "tasks": [{ "title": "...", "detail": "...", "category": "general|bugfix|prd_review|ops", "priority": "p0"|"p1"|"p2"|"p3", "project": "..." }],',
   '  "wikiPage": { "slug": "topics/...", "title": "...", "summary": "...", "body": "## Section\\n..." } // optional, only for substantial documents/transcripts',
   "}",
-  "If the input is casual chatter with no durable facts, rules, or real work tasks, return {}.",
+  "Tasks rule: ONLY extract unfinished, concrete work tasks that explicitly require the Owner to take action (assigned to, requested of, or committed by the Owner). NEVER extract tasks owned by another person (e.g. 'Alice needs to ask Bob'), already-completed items, or casual questions.",
+  'Preferences rule: ONLY extract kind="preference" when the Owner states their own rule/preference; NEVER extract opinions from third-party articles/documents as kind="preference".',
+  "If the input is casual chatter with no durable facts, rules, or real work tasks for the Owner, return {}.",
 ].join("\n");
+
+export interface LlmSignalExtractorOptions {
+  /** Human-readable Owner name/aliases (e.g. "Alice (AL)") so task extraction strictly filters for Owner-owned actions. */
+  ownerLabel?: string;
+}
 
 /** Generic LLM signal extractor powered by any `TextCompleter` (e.g. `AcpTextCompleter`). */
 export class LlmSignalExtractor implements SignalExtractor {
   readonly name: string;
+  private readonly ownerLabel?: string;
 
-  constructor(private readonly completer: TextCompleter) {
+  constructor(private readonly completer: TextCompleter, opts: LlmSignalExtractorOptions = {}) {
     this.name = `llm:${completer.name}`;
+    this.ownerLabel = opts.ownerLabel?.trim() || undefined;
   }
 
   async extract(item: RawSourceItem, opts?: SignalExtractOptions): Promise<ExtractedSignals> {
     const userPrompt = [
       `SourceType: ${item.sourceType}`,
+      this.ownerLabel ? `Owner: ${this.ownerLabel}` : "",
       item.title ? `Title: ${item.title}` : "",
       item.author ? `Author: ${item.author}` : "",
       `SourceRef: ${item.sourceRef}`,
       opts?.extractTasks === false
         ? 'TaskExtraction: DISABLED (this document is not in the task allowlist; you MUST return "tasks": []).'
-        : "",
+        : this.ownerLabel
+          ? `TaskExtraction: ONLY tasks requiring action by Owner (${this.ownerLabel}); ignore tasks owned by others.`
+          : "",
       "",
       "Content:",
       item.text.slice(0, 16_000),
