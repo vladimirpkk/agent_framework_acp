@@ -611,6 +611,14 @@ describe("v0.4.1 Chat Proxy: @mentions, list_chat_members, owner-only search_dir
       await emit(makeGroupMsg(6, "t_100", "收到", { atMe: false }));
       await new Promise((r) => setTimeout(r, 60));
       assert.equal(sentTexts.length, 4);
+
+      // 7. Stale 7-day-old catchup message with @KK -> MUST be dropped as stale_catchup (0 replies!)
+      const staleCatchup = makeGroupMsg(7, "t_old", "@KK 7天前的旧消息", { atMe: true });
+      staleCatchup.source = "catchup";
+      staleCatchup.eventTimeMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
+      await emit(staleCatchup);
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(sentTexts.length, 4);
     } finally {
       await orchestrator.stop();
       store.close();

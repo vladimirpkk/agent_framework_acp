@@ -70,6 +70,8 @@ export interface ChatProxyOrchestratorOptions {
   allowPeerDirectoryAndForward?: boolean;
   /** If true, only persist `topicPresence` on real sub-threads (`anchor !== "main"`), preventing main-lobby hijack. Default false. */
   topicPresenceThreadsOnly?: boolean;
+  /** Maximum age in ms for `source === "catchup"` backfill events before being ignored as stale (default 5 minutes). */
+  maxCatchupAgeMs?: number;
   escalationBroker?: HumanEscalationBroker;
   /** Optional semantic/keyword TurnRouter invoked ONLY for rules with `agent: "auto"`. */
   router?: TurnRouter;
@@ -404,6 +406,21 @@ export class ChatProxyOrchestrator {
 
     if (event.flags.isGatewayEcho) {
       this.chatStore.recordInboundAudit({ ...baseAudit, verdict: "echo", ruleName: "gateway_echo" });
+      return;
+    }
+
+    // 0. Drop stale `catchup` backfill messages (e.g. days-old history replayed on gateway reconnect)
+    const maxCatchupAgeMs = this.opts.maxCatchupAgeMs ?? 5 * 60_000;
+    if (
+      event.source === "catchup" &&
+      event.eventTimeMs > 0 &&
+      Date.now() - event.eventTimeMs > maxCatchupAgeMs
+    ) {
+      this.chatStore.recordInboundAudit({
+        ...baseAudit,
+        verdict: "ignore",
+        ruleName: "stale_catchup",
+      });
       return;
     }
 

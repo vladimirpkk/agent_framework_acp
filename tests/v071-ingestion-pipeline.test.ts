@@ -329,9 +329,13 @@ test("v0.7.1 Admin REST exposes POST /api/cognitive/command and POST /api/cognit
 
 test("v0.7.3 IngestionPipeline enforces default-deny documentTaskAllowlist for Wiki/Doc sources", async () => {
   const acp = new CapturingMockAcpBackend();
-  // Even if LLM ignores the prompt hint and returns tasks, pipeline MUST drop them unless allowlisted!
+  // Even if LLM ignores the prompt hint and returns tasks OR preferences from a document,
+  // pipeline MUST drop document preferences and drop document tasks unless allowlisted!
   acp.replyText = JSON.stringify({
-    memories: [{ kind: "fact", subject: "周度需求", content: "新增 2 个检索优化项" }],
+    memories: [
+      { kind: "fact", subject: "周度需求", content: "新增 2 个检索优化项" },
+      { kind: "preference", subject: "文章作者", content: "他喜欢用 Mac mini 记录生活" },
+    ],
     tasks: [{ title: "修复检索排序回归", detail: "来源文档待办", category: "bugfix", priority: "p1" }],
     wikiPage: { slug: "topics/doc-gate", title: "测试文档", body: "## 概况\n正文内容。" },
   });
@@ -406,7 +410,7 @@ documentTaskAllowlist:
     });
     assert.equal(allowedByGlob.inboxCreated.length, 1);
 
-    // 4. Non-document source (conversation) is unaffected by document allowlist!
+    // 4. Non-document source (conversation) is unaffected by document allowlist & document preference gate!
     const chatRes = await ingestion.ingest({
       sourceType: "conversation",
       sourceId: "chat:c1:1",
@@ -415,7 +419,7 @@ documentTaskAllowlist:
       ring: "owner_private",
       text: "请你明天前帮忙修复检索排序回归",
     });
-    assert.equal(chatRes.inboxCreated.length, 1);
+    assert.equal(chatRes.inboxCreated.length, 2); // 1 preference + 1 task
   } finally {
     await runtime.stop();
   }

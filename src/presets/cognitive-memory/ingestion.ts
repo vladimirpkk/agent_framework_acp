@@ -736,6 +736,10 @@ export class IngestionPipeline {
     // ---- Stage 3 & 4: Reconcile & Commit / Inbox ----
     // 3A. Memories
     for (const cand of signals.memories ?? []) {
+      // Third-party documents/articles must NEVER propose personal agent behavior rules (`preference`).
+      // Behavior rules should only come from manual `/rule`, feedback diffs, or live conversation.
+      if (item.sourceType === "document" && cand.kind === "preference") continue;
+
       const targetRing = cand.ringOverride ?? ring;
       const writeMode: WritePolicyMode = isManual
         ? this.policy.manualCommands
