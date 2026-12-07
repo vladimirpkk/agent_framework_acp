@@ -352,6 +352,7 @@ const LLM_EXTRACTOR_SYSTEM_PROMPT = [
   '  "wikiPage": { "slug": "topics/...", "title": "...", "summary": "...", "body": "## Section\\n..." } // optional, only for substantial documents/transcripts',
   "}",
   "Tasks rule: ONLY extract unfinished, concrete work tasks that explicitly require the Owner to take action (assigned to, requested of, or committed by the Owner). NEVER extract tasks owned by another person (e.g. 'Alice needs to ask Bob'), already-completed items, or casual questions.",
+  'Context resolution rule: When the input includes [Recent Conversation Context] or [Quoted Message(s)] alongside [New Messages], use the context ONLY to resolve pronouns/references (e.g. "这个", "那个", "他", "上面说的") so extracted task titles and details are concrete and self-contained; NEVER extract unrelated older tasks that only appear in the context section.',
   'Preferences rule: ONLY extract kind="preference" when the Owner states their own rule/preference; NEVER extract opinions from third-party articles/documents as kind="preference".',
   "If the input is casual chatter with no durable facts, rules, or real work tasks for the Owner, return {}.",
 ].join("\n");
