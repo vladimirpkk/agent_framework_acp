@@ -627,6 +627,8 @@ export interface IngestionPipelineOptions {
   fetchers?: SourceFetcher[];
   policy?: Partial<IngestionPolicyConfig>;
   auditStore?: AuditStore;
+  /** Optional callback triggered when Owner chooses "approve_task_agent" directly on a 1-step candidate task card. */
+  onTaskApprovedForAgent?: (taskId: string) => Promise<void> | void;
 }
 
 const NOISE_ONLY_RE =
@@ -856,7 +858,8 @@ export class IngestionPipeline {
           title: `确认是否记入工作待办：${cand.title}`,
           summary: `来源: ${item.sourceRef}\n详情: ${cand.detail ?? "(无)"}`,
           options: [
-            { id: "approve_task", label: "记入待办" },
+            { id: "approve_task", label: "✅ 记入待办（我自己）" },
+            { id: "approve_task_agent", label: "🤖 交给 Agent 处理" },
             { id: "ignore_task", label: "忽略（非待办）" },
           ],
           chatId: item.chatId,
@@ -1249,23 +1252,46 @@ export class IngestionPipeline {
         this.opts.tasks.markSourceIgnored(sourceRef, "rejected_by_owner_in_inbox");
         return;
       }
-      if (chosen === "approve_task") {
+      if (chosen === "approve_task" || chosen === "approve_task_human" || chosen === "approve_task_agent") {
         const cand = item.payload.candidate as ExtractedTaskCandidate | undefined;
         const ring = (item.payload.ring as VisibilityRing | undefined) ?? "owner_private";
         if (cand?.title) {
+          const isAgent = chosen === "approve_task_agent";
           const created: { task: TaskRecord | null } = this.opts.tasks.upsert({
             title: cand.title,
             detail: cand.detail,
             category: cand.category ?? "general",
             priority: cand.priority ?? "p2",
             project: cand.project,
+            executor: isAgent ? "agent" : "human",
+            strategy: isAgent ? "agent_workflow" : "human_only",
             chatId: typeof item.payload.chatId === "string" ? item.payload.chatId : undefined,
             threadRef: typeof item.payload.threadRef === "string" ? item.payload.threadRef : undefined,
             sourceRef: sourceRef || undefined,
             dedupeKey: cand.dedupeKey,
             ring,
           });
-          void created;
+          if (created.task) {
+            if (isAgent) {
+              if (this.opts.onTaskApprovedForAgent) {
+                void Promise.resolve(this.opts.onTaskApprovedForAgent(created.task.id)).catch(
+                  () => undefined
+                );
+              }
+            } else {
+              // Mark directly as assigned_to_human so CognitiveScheduler will NOT pop a redundant 2nd ask_owner card!
+              this.opts.tasks.update(created.task.id, {
+                status: "waiting_external",
+                executor: "human",
+                strategy: "human_only",
+                logEntry: {
+                  event: "assigned_to_human",
+                  strategy: "human_only",
+                  detail: "owner_confirmed_in_inbox",
+                },
+              });
+            }
+          }
         }
       }
     }
