@@ -147,6 +147,9 @@ function makeHarness(
       const exists = options?.chatExists ? options.chatExists(chatId) : true;
       return { chatId, exists, isExternal: false, isSelfChat: chatId === "self" };
     },
+    async queryContext() {
+      return { messages: [], complete: true };
+    },
   };
 
   const ownerNotify: OwnerNotifyPort = {
@@ -506,6 +509,239 @@ describe("ChatProxyOrchestrator (Layer 2 preset on SessionRuntime)", () => {
       assert.equal(paused?.pausedBy, "system");
       assert.equal(paused?.pauseReason, "chat_unavailable");
       assert.ok(h.ownerCards.some((c) => c.kind === "alert" && c.title.includes(missingJob.jobId)));
+    } finally {
+      await h.orch.stop();
+      h.kernelStore.close();
+    }
+  });
+
+  it("mid-turn topic inbox: intercepts send_message once with new messages and avoids redundant follow-up turns", async () => {
+    let releaseWork!: () => void;
+    const workGate = new Promise<void>((r) => {
+      releaseWork = r;
+    });
+    let notifyTurnStarted!: () => void;
+    const turnStarted = new Promise<void>((r) => {
+      notifyTurnStarted = r;
+    });
+    let firstSendResultText = "";
+    let turnRuns = 0;
+
+    const h = makeHarness(async (input, runtime) => {
+      turnRuns += 1;
+      notifyTurnStarted();
+      await workGate;
+
+      // Agent tries to send outdated reply -> MUST be paused once with both mid-turn supplements
+      const r1 = await runtime.mcpHub.invokeTool(input.handle.sessionUuid, "send_message", {
+        text: "旧版回复（没看到补充）",
+      });
+      assert.equal(r1.isError, true, "First send_message must pause when unseen mid-turn messages exist");
+      firstSendResultText = r1.content.map((c) => c.text ?? "").join("\n");
+      assert.match(firstSendResultText, /new_topic_messages_arrived/);
+      assert.match(firstSendResultText, /补充1：Tier 2 也要改/);
+      assert.match(firstSendResultText, /补充2：单测顺便补齐/);
+
+      // Agent incorporates the supplements and re-sends -> succeeds cleanly!
+      const r2 = await runtime.mcpHub.invokeTool(input.handle.sessionUuid, "send_message", {
+        text: "已吸收两条补充，全部改完发你",
+      });
+      assert.equal(r2.isError, undefined);
+      return { stopReason: "end_turn", assistantText: "done", cancelled: false };
+    });
+
+    await h.orch.start();
+    try {
+      await h.emit(
+        makeMsg({
+          seq: 1,
+          msgId: "om_topic_init",
+          chatId: "oc_rd",
+          anchor: "t_cr_1",
+          senderId: "ou_alice",
+          atMe: true,
+          content: "帮我修一下这个 MR",
+        })
+      );
+      await turnStarted;
+
+      // Two supplementary messages arrive while turn 1 is still working
+      await h.emit(
+        makeMsg({
+          seq: 2,
+          msgId: "om_topic_sup1",
+          chatId: "oc_rd",
+          anchor: "t_cr_1",
+          senderId: "ou_alice",
+          atMe: true,
+          content: "补充1：Tier 2 也要改",
+        })
+      );
+      await h.emit(
+        makeMsg({
+          seq: 3,
+          msgId: "om_topic_sup2",
+          chatId: "oc_rd",
+          anchor: "t_cr_1",
+          senderId: "ou_bob",
+          atMe: true,
+          content: "补充2：单测顺便补齐",
+        })
+      );
+      // Wait for coalescer window (interactiveWindowMs=20 in harness) to push both into activeInbox
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(h.sentMessages.length, 0, "Nothing sent yet before workGate releases");
+
+      releaseWork();
+      await h.waitForSettledCount(1);
+      await new Promise((r) => setTimeout(r, 80));
+
+      assert.equal(turnRuns, 1, "All mid-turn messages absorbed in turn 1 -> 0 redundant extra turns");
+      assert.equal(h.settled.length, 1);
+      assert.equal(h.sentMessages.length, 1);
+      assert.equal(h.sentMessages[0]?.text, "已吸收两条补充，全部改完发你");
+    } finally {
+      await h.orch.stop();
+      h.kernelStore.close();
+    }
+  });
+
+  it("mid-turn topic inbox: piggybacks unread messages on non-send MCP tools and coalesces post-send burst into 1 follow-up turn", async () => {
+    let releaseAfterContext!: () => void;
+    const afterContextGate = new Promise<void>((r) => {
+      releaseAfterContext = r;
+    });
+    let releaseTurn1Exit!: () => void;
+    const turn1ExitGate = new Promise<void>((r) => {
+      releaseTurn1Exit = r;
+    });
+    let notifyTurn1InWork!: () => void;
+    const turn1InWork = new Promise<void>((r) => {
+      notifyTurn1InWork = r;
+    });
+    let notifyTurn1Sent!: () => void;
+    const turn1Sent = new Promise<void>((r) => {
+      notifyTurn1Sent = r;
+    });
+
+    const turnPrompts: string[] = [];
+    let turnCount = 0;
+
+    const h = makeHarness(async (input, runtime) => {
+      turnCount += 1;
+      const promptStr =
+        typeof input.prompt === "string"
+          ? input.prompt
+          : input.prompt.items.map((i) => i.text).join("\n");
+      turnPrompts.push(promptStr);
+
+      if (turnCount === 1) {
+        notifyTurn1InWork();
+        await afterContextGate;
+
+        // Call get_context -> must piggyback the mid-turn message immediately
+        const ctxRes = await runtime.mcpHub.invokeTool(input.handle.sessionUuid, "get_context", {
+          limit: 5,
+        });
+        const ctxText = ctxRes.content.map((c) => c.text ?? "").join("\n");
+        assert.match(ctxText, /本话题新补充消息/);
+        assert.match(ctxText, /中途工具补充A/);
+
+        // Since get_context already consumed 补充A, send_message goes straight through!
+        const sendRes = await runtime.mcpHub.invokeTool(input.handle.sessionUuid, "send_message", {
+          text: "第一轮回复（已含补充A）",
+        });
+        assert.equal(sendRes.isError, undefined);
+        notifyTurn1Sent();
+
+        // Wait while 3 post-send messages arrive before turn 1 exits
+        await turn1ExitGate;
+        return { stopReason: "end_turn", assistantText: "turn1 done", cancelled: false };
+      }
+
+      // Turn 2 must receive ALL 3 post-send messages merged into ONE single turn!
+      await runtime.mcpHub.invokeTool(input.handle.sessionUuid, "send_message", {
+        text: "第二轮一次性处理完3条后续消息",
+      });
+      return { stopReason: "end_turn", assistantText: "turn2 done", cancelled: false };
+    });
+
+    await h.orch.start();
+    try {
+      await h.emit(
+        makeMsg({
+          seq: 10,
+          msgId: "om_burst_init",
+          chatId: "oc_rd",
+          anchor: "t_cr_2",
+          senderId: "ou_alice",
+          atMe: true,
+          content: "初始请求",
+        })
+      );
+      await turn1InWork;
+
+      // 1 message arrives before get_context
+      await h.emit(
+        makeMsg({
+          seq: 11,
+          msgId: "om_burst_mid",
+          chatId: "oc_rd",
+          anchor: "t_cr_2",
+          senderId: "ou_alice",
+          atMe: true,
+          content: "中途工具补充A",
+        })
+      );
+      await new Promise((r) => setTimeout(r, 60));
+      releaseAfterContext();
+      await turn1Sent;
+
+      // 3 messages arrive AFTER send_message while turn 1 is still finishing
+      await h.emit(
+        makeMsg({
+          seq: 12,
+          msgId: "om_post_1",
+          chatId: "oc_rd",
+          anchor: "t_cr_2",
+          senderId: "ou_alice",
+          atMe: true,
+          content: "后续消息1",
+        })
+      );
+      await h.emit(
+        makeMsg({
+          seq: 13,
+          msgId: "om_post_2",
+          chatId: "oc_rd",
+          anchor: "t_cr_2",
+          senderId: "ou_bob",
+          atMe: true,
+          content: "后续消息2",
+        })
+      );
+      await h.emit(
+        makeMsg({
+          seq: 14,
+          msgId: "om_post_3",
+          chatId: "oc_rd",
+          anchor: "t_cr_2",
+          senderId: "ou_alice",
+          atMe: true,
+          content: "后续消息3",
+        })
+      );
+      await new Promise((r) => setTimeout(r, 80));
+      releaseTurn1Exit();
+
+      await h.waitForSettledCount(2);
+      await new Promise((r) => setTimeout(r, 80));
+
+      assert.equal(turnCount, 2, "3 post-send messages must coalesce into 1 single follow-up turn (total 2, not 4)");
+      assert.equal(h.settled.length, 2);
+      assert.match(turnPrompts[1]!, /后续消息1/);
+      assert.match(turnPrompts[1]!, /后续消息2/);
+      assert.match(turnPrompts[1]!, /后续消息3/);
     } finally {
       await h.orch.stop();
       h.kernelStore.close();

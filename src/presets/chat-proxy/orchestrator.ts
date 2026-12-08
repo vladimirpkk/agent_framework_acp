@@ -147,6 +147,29 @@ export interface ChatProxySnapshot extends SessionRuntimeSnapshot {
  * - DraftOutbox atomic CAS approval flow + DeliveryFuse + flicker-free TurnAcknowledgement
  * - Scheduled job live re-authorization
  */
+interface ActiveTopicInbox {
+  traceId: string;
+  accountId: string;
+  chatId: string;
+  anchor: string;
+  agent: string;
+  pendingEvents: InboundMessageEvent[];
+  seenByTurnMsgIds: Set<string>;
+  latestBatch?: CoalescedBatch;
+}
+
+function formatMidTurnEvents(events: InboundMessageEvent[]): string {
+  return events
+    .map((e) => {
+      const who = e.sender.name || e.sender.id;
+      const ts = new Date(e.eventTimeMs || Date.now()).toLocaleTimeString("zh-CN", {
+        hour12: false,
+      });
+      return `- [${ts}] ${who} (msgId=${e.message.msgId}): ${e.message.content}`;
+    })
+    .join("\n");
+}
+
 export class ChatProxyOrchestrator {
   readonly runtime: SessionRuntime;
   readonly chatStore: ChatProxyStore;
@@ -156,8 +179,10 @@ export class ChatProxyOrchestrator {
   private readonly dedupeKeysByEvent = new WeakMap<InboundMessageEvent, Map<string, string>>();
   private readonly yieldedKeys = new Set<string>();
   private readonly lastRoutedAgentByScope = new Map<string, string>();
+  private readonly activeTopicInboxes = new Map<string, ActiveTopicInbox>();
   private scheduleTimer?: ReturnType<typeof setInterval>;
   private started = false;
+  private stopped = false;
 
   constructor(private readonly opts: ChatProxyOrchestratorOptions) {
     this.runtime = opts.runtime;
@@ -190,6 +215,7 @@ export class ChatProxyOrchestrator {
   async start(): Promise<void> {
     if (this.started) return;
     this.started = true;
+    this.stopped = false;
     await this.runtime.start();
     await this.opts.gateway.start((event) => this.handleGatewayEvent(event));
 
@@ -205,6 +231,8 @@ export class ChatProxyOrchestrator {
   async stop(): Promise<void> {
     if (!this.started) return;
     this.started = false;
+    this.stopped = true;
+    this.activeTopicInboxes.clear();
     if (this.scheduleTimer) {
       clearInterval(this.scheduleTimer);
       this.scheduleTimer = undefined;
@@ -470,6 +498,7 @@ export class ChatProxyOrchestrator {
           );
         });
         this.coalescer.cancelObservation(event.accountId, event.message.chatId, event.message.anchor);
+        this.clearActiveTopicPending(event.accountId, event.message.chatId, event.message.anchor);
         return;
       }
       if (trimmed === "/clear") {
@@ -488,6 +517,7 @@ export class ChatProxyOrchestrator {
           );
         });
         this.coalescer.cancelObservation(event.accountId, event.message.chatId, event.message.anchor);
+        this.clearActiveTopicPending(event.accountId, event.message.chatId, event.message.anchor);
         const sessions = this.runtime.listSessions(500);
         for (const s of sessions) {
           if (
@@ -849,11 +879,124 @@ export class ChatProxyOrchestrator {
     return null;
   }
 
-  private async executeCoalescedBatch(batch: CoalescedBatch): Promise<TurnSummary> {
+  private clearActiveTopicPending(accountId: string, chatId: string, anchor: string): void {
+    for (const inbox of this.activeTopicInboxes.values()) {
+      if (inbox.accountId === accountId && inbox.chatId === chatId && inbox.anchor === anchor) {
+        inbox.pendingEvents.length = 0;
+        inbox.latestBatch = undefined;
+      }
+    }
+  }
+
+  private async executeCoalescedBatch(batch: CoalescedBatch): Promise<TurnSummary | undefined> {
     const lastEvent = batch.events[batch.events.length - 1]!;
     const traceId = lastEvent.traceId || `tr_${randomUUID().slice(0, 12)}`;
     const baseGrant = batch.grant;
     const scopeTag = baseGrant.isPassive ? `passive:${baseGrant.ruleName}` : "primary";
+
+    // Active-topic mid-turn inbox coalescing (non-passive interactive turns only):
+    // If an interactive turn for this exact (account, chat, anchor, agent) is already running,
+    // buffer the new events into that turn's live inbox instead of spawning N stacked turns.
+    const activeTopicKey =
+      !baseGrant.isPassive && baseGrant.executionMode === "interactive"
+        ? `${batch.principal.accountId}:${batch.chatId}:${batch.anchor}:${baseGrant.agent}`
+        : undefined;
+
+    if (activeTopicKey) {
+      const existingInbox = this.activeTopicInboxes.get(activeTopicKey);
+      if (existingInbox) {
+        const knownIds = new Set(existingInbox.pendingEvents.map((e) => e.message.msgId));
+        let added = 0;
+        for (const ev of batch.events) {
+          if (!knownIds.has(ev.message.msgId) && !existingInbox.seenByTurnMsgIds.has(ev.message.msgId)) {
+            existingInbox.pendingEvents.push(ev);
+            knownIds.add(ev.message.msgId);
+            added += 1;
+          }
+        }
+        existingInbox.latestBatch = batch;
+        if (added > 0) {
+          this.runtime.audit.recordAction({
+            traceId: existingInbox.traceId,
+            category: "inbound",
+            action: "mid_turn_buffered",
+            actorId: batch.principal.actorId,
+            actorName: batch.principal.actorName,
+            target: batch.chatId,
+            outcome: "ok",
+            summary: `Buffered ${added} mid-turn message(s) into active turn ${existingInbox.traceId}`,
+            details: {
+              chatId: batch.chatId,
+              anchor: batch.anchor,
+              msgIds: batch.events.map((e) => e.message.msgId),
+              totalPending: existingInbox.pendingEvents.length,
+            },
+          });
+        }
+        return undefined;
+      }
+    }
+
+    const activeInbox: ActiveTopicInbox | undefined = activeTopicKey
+      ? {
+          traceId,
+          accountId: batch.principal.accountId,
+          chatId: batch.chatId,
+          anchor: batch.anchor,
+          agent: baseGrant.agent,
+          pendingEvents: [],
+          seenByTurnMsgIds: new Set(batch.events.map((e) => e.message.msgId)),
+        }
+      : undefined;
+    if (activeTopicKey && activeInbox) {
+      this.activeTopicInboxes.set(activeTopicKey, activeInbox);
+    }
+
+    let wasCancelled = false;
+    try {
+      return await this.runCoalescedBatchInner(batch, traceId, scopeTag, activeInbox, (cancelled) => {
+        wasCancelled = cancelled;
+      });
+    } finally {
+      if (activeTopicKey && activeInbox) {
+        if (this.activeTopicInboxes.get(activeTopicKey) === activeInbox) {
+          this.activeTopicInboxes.delete(activeTopicKey);
+        }
+        const remaining = activeInbox.pendingEvents.filter(
+          (e) => !activeInbox.seenByTurnMsgIds.has(e.message.msgId)
+        );
+        if (!this.stopped && !wasCancelled && remaining.length > 0 && activeInbox.latestBatch) {
+          const latestEv = remaining[remaining.length - 1]!;
+          const freshEval = this.opts.policy.evaluate(latestEv, {
+            topicPresence: this.chatStore.hasTopicPresence(
+              activeInbox.accountId,
+              activeInbox.chatId,
+              activeInbox.anchor
+            ),
+          });
+          if (freshEval.grant.verdict === "allow") {
+            const mergedBatch: CoalescedBatch = {
+              ...activeInbox.latestBatch,
+              principal: freshEval.principal,
+              grant: freshEval.grant,
+              events: remaining,
+            };
+            void this.executeCoalescedBatch(mergedBatch).catch(() => undefined);
+          }
+        }
+      }
+    }
+  }
+
+  private async runCoalescedBatchInner(
+    batch: CoalescedBatch,
+    traceId: string,
+    scopeTag: string,
+    activeInbox: ActiveTopicInbox | undefined,
+    onCancelledState: (wasCancelled: boolean) => void
+  ): Promise<TurnSummary> {
+    const lastEvent = batch.events[batch.events.length - 1]!;
+    const baseGrant = batch.grant;
 
     // Dynamic routing ONLY when rule explicitly sets `agent: "auto"` + `candidateAgents[]`
     let resolvedAgent = baseGrant.agent;
@@ -925,6 +1068,38 @@ export class ChatProxyOrchestrator {
       for (const k of dedupeKeys) this.runtime.store.markInputSideEffectPossible(k);
     };
 
+    const consumeUnreadMidTurnEvents = (
+      channel: "build_prompt" | "send_message" | "tool_piggyback"
+    ): InboundMessageEvent[] => {
+      if (!activeInbox || activeInbox.pendingEvents.length === 0) return [];
+      const unread = activeInbox.pendingEvents.filter(
+        (e) => !activeInbox.seenByTurnMsgIds.has(e.message.msgId)
+      );
+      if (unread.length === 0) return [];
+      for (const ev of unread) {
+        activeInbox.seenByTurnMsgIds.add(ev.message.msgId);
+        this.chatStore.linkInboundAuditTrace(ev.message.chatId, ev.message.msgId, traceId, sessionKey);
+        const dk = this.dedupeKeysByEvent.get(ev)?.get(scopeTag);
+        if (dk && !dedupeKeys.includes(dk)) dedupeKeys.push(dk);
+      }
+      this.runtime.audit.recordAction({
+        traceId,
+        sessionKey,
+        category: "inbound",
+        action: `mid_turn_injected.${channel}`,
+        actorId: grant.agent,
+        target: batch.chatId,
+        outcome: "ok",
+        summary: `Injected ${unread.length} mid-turn topic message(s) via ${channel}`,
+        details: {
+          channel,
+          msgIds: unread.map((e) => e.message.msgId),
+          previews: unread.map((e) => e.message.content.slice(0, 120)),
+        },
+      });
+      return unread;
+    };
+
     const outputCtrl = new TurnOutputController({
       traceId,
       grant,
@@ -956,6 +1131,21 @@ export class ChatProxyOrchestrator {
       grant,
       allowedCrossChatTargetIds: allowlistedCrossTargets,
       onSendMessage: async (args) => {
+        // Pre-delivery guard: if new unseen messages arrived in this topic while the agent was working,
+        // pause this send ONCE and hand the new messages directly to the running turn so it incorporates
+        // them before posting an outdated reply.
+        const midTurnUnread = consumeUnreadMidTurnEvents("send_message");
+        if (midTurnUnread.length > 0) {
+          return {
+            ok: false,
+            error: [
+              `new_topic_messages_arrived: 暂停本次发送——在你处理期间，本话题刚收到 ${midTurnUnread.length} 条新补充消息（旧消息未发出）：`,
+              formatMidTurnEvents(midTurnUnread),
+              "请先吸收上述新信息并核对是否需要调整方案/补改代码或更新回复；确认无误后重新调用 `send_message` 即可正常发出。",
+            ].join("\n"),
+          };
+        }
+
         const requestedTarget = args.targetChatId?.trim();
         const isCrossChat = Boolean(requestedTarget && requestedTarget !== batch.chatId);
         if (isCrossChat) {
@@ -1325,6 +1515,35 @@ export class ChatProxyOrchestrator {
       );
     }
 
+    const rawTools = [...chatTools, ...escalationTools, ...delegationTools, ...extraTools];
+    // Piggyback any newly arrived topic messages onto non-send_message MCP tool results
+    // so long-running turns (e.g. after `delegate_to_worker` or `get_context`) see updates immediately.
+    const wrappedTools: SessionTool[] = activeInbox
+      ? rawTools.map((tool) => {
+          if (tool.definition.name === "send_message") return tool;
+          return {
+            definition: tool.definition,
+            handler: async (args, ctx) => {
+              const result = await tool.handler(args, ctx);
+              const unread = consumeUnreadMidTurnEvents("tool_piggyback");
+              if (unread.length === 0) return result;
+              return {
+                ...result,
+                content: [
+                  ...result.content,
+                  {
+                    type: "text" as const,
+                    text:
+                      `\n\n[⚠️ 本话题新补充消息（在你刚才工作期间收到，请直接并入当前任务处理）]\n` +
+                      formatMidTurnEvents(unread),
+                  },
+                ],
+              };
+            },
+          };
+        })
+      : rawTools;
+
     // Delegate core execution to Layer 1 universal `SessionRuntime`!
     const execResult = await this.runtime.runTurn({
       traceId,
@@ -1352,7 +1571,7 @@ export class ChatProxyOrchestrator {
           memoryScopes: grant.memoryScopes,
         },
       },
-      tools: [...chatTools, ...escalationTools, ...delegationTools, ...extraTools],
+      tools: wrappedTools,
       permissionEvaluator: parentPermEvaluator,
       hooks: {
         beforeExecute: async () => {
@@ -1365,6 +1584,10 @@ export class ChatProxyOrchestrator {
           return { proceed: true };
         },
         buildPrompt: async ({ existingSession, handle, signal }) => {
+          // Fold any messages that arrived while waiting for session/lane initialization right into this turn's prompt
+          const earlyArrivals = consumeUnreadMidTurnEvents("build_prompt");
+          const promptEvents = earlyArrivals.length > 0 ? [...batch.events, ...earlyArrivals] : batch.events;
+
           let historyNotes: Array<{
             msgId?: string;
             text: string;
@@ -1381,7 +1604,7 @@ export class ChatProxyOrchestrator {
                   { chatId: batch.chatId, anchor: batch.anchor, limit: 10 },
                   signal
                 );
-                const currentIds = new Set(batch.events.map((e) => e.message.msgId));
+                const currentIds = new Set(promptEvents.map((e) => e.message.msgId));
                 historyNotes = page.messages
                   .filter((m) => !currentIds.has(m.msgId))
                   .map((m) => ({
@@ -1409,7 +1632,7 @@ export class ChatProxyOrchestrator {
             sessionKey,
             grant,
             principal: batch.principal,
-            events: batch.events,
+            events: promptEvents,
             historyNotes,
             ledgerNotes,
           });
@@ -1450,6 +1673,7 @@ export class ChatProxyOrchestrator {
 
     const policyStale = execResult.status === "aborted_pre_run" && execResult.abortReason === "policy_stale";
     const wasCancelled = execResult.status === "cancelled";
+    onCancelledState(wasCancelled);
     const isError = execResult.status === "failed";
 
     const disposition = outputCtrl.settleDisposition({
